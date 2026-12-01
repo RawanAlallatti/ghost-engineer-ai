@@ -1,6 +1,6 @@
 # ⚡ Ghost Engineer AI
 
-**AI-assisted transformer fault diagnosis from Dissolved Gas Analysis (DGA), with equipment pages for substation maintenance.**
+**A substation maintenance assistant: AI-assisted transformer fault diagnosis from Dissolved Gas Analysis (DGA), equipment pages with test history, and an alert agent that sends the right department a prioritised message.**
 
 Capstone project, CODED AI & Data Science bootcamp (graduation 10 December 2026).
 
@@ -77,10 +77,49 @@ The IEEE layer works as a **gate**: the ML model has no "healthy" class and woul
 ## The app
 
 - **Manual DGA input:** enter gas values and get the per-gas table, the result and the engineer guide.
-- **Equipment pages:** 7 demo items (5 distribution transformers 11/0.433 kV, an 11 kV switchgear, a 433 V LV panel) with test history (Megger, TTR, trip test), open problems and recommended actions. Each page has a **QR code** link (`?id=TR-01`).
-- Built with Streamlit, SQLite and scikit-learn.
+- **Equipment pages:** 9 demo items (5 distribution transformers 11/0.433 kV, an 11 kV switchgear, a 433 V LV panel, a UPS, a diesel generator) with test history (Megger, TTR, trip test, battery and load tests), open problems, recommended actions, the responsible department and the maintenance vendor. Each page has a **QR code** link (`?id=TR-01`).
+- Built with Streamlit, SQLite, scikit-learn and the Telegram Bot API.
 
-⚠️ **All equipment and test records in the app are fictional demo data.** No real facility data is used.
+## The alert agent
+
+A maintenance monitoring agent that turns the app from a tool that waits to be asked into an assistant that notices problems and routes them.
+
+```
+Run agent
+   │
+   ▼
+Scan every item: open test failures + latest DGA result
+   │
+   ▼
+Alarm level (rules from the sourced engineer guide)
+   🔴 Critical  e.g. acetylene High (active arcing), or a failed test marked "do not energize"
+   🟠 Warning   other elevated gases or failed tests
+   🔵 Info      failures already resolved by a retest
+   │
+   ▼
+Route by equipment type → department (Transformers/HV, Low Voltage, UPS, Generators, HVAC, SCADA)
+   │
+   ▼
+Short Telegram alert (Arabic + English) + full details in the app:
+problem, next steps, responsible engineer, maintenance vendor contact, tools to bring
+```
+
+- **Different sounds per level:** Critical alerts come from a separate bot set to an industrial alarm tone, Warning alerts use a normal tone, Info alerts are silent. The laptop also plays the alarm when a Critical item is found.
+- The sending part is one function, so Telegram can be replaced by WhatsApp or a phone call without changing the agent.
+- The agent reads the **recorded test results and DGA samples in the database**, not live sensors (no SCADA connection).
+
+## Ghost Engineer and SCADA
+
+SCADA shows what is happening now (voltages, currents, breaker states, trips). Ghost Engineer covers what SCADA does not see: offline test and laboratory results (DGA, Megger, TTR), slow problems developing inside equipment, what they mean, what to do next and who should go. It complements SCADA; it does not replace it.
+
+## Privacy and security
+
+- **People:** demo names only; all demo alerts go to the author's own phone. In real use, alerts go to a department channel instead of personal numbers, and technicians' findings are used to improve the system, not to evaluate people.
+- **Facility:** all equipment, locations and companies in the app are fictional. In real use, the app runs on the internal network with login and role-based access, because substation data is critical-infrastructure information.
+- **Messages:** alerts contain only the level, equipment ID, department and a link; details stay inside the app.
+- Bot tokens are kept in Streamlit Secrets, never in this repository.
+
+⚠️ **All equipment, people, companies and test records in the app are fictional demo data.** No real facility data is used.
 
 ## Limitations
 
@@ -95,13 +134,16 @@ The IEEE layer works as a **gate**: the ML model has no "healthy" class and woul
 - Fault and gas-trend forecasting with time-stamped DGA data.
 - External test on DGA data from other utilities.
 - Review of the engineer guide by senior maintenance engineers.
+- Technicians record the actual finding when closing a job, building the confirmed-fault data the public dataset lacks.
+- WhatsApp or phone-call alerts; searching for unknown maintenance vendors.
 
 ## Files
 
 | File | Content |
 |---|---|
-| `app_capstone.py` | Streamlit app (decision rules, SQLite demo database, engineer guide) |
+| `app_capstone.py` | Streamlit app (decision rules, SQLite demo database, engineer guide, alert agent) |
 | `ghost_rf.joblib` | Final Random Forest model (scikit-learn 1.6.1) |
+| `ghost_critical_alarm.mp3` | Alarm sound for Critical alerts (made for this project) |
 | `requirements.txt` | Python packages |
 
 ## Author

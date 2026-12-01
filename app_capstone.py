@@ -9,6 +9,7 @@ import sqlite3
 
 import joblib
 import pandas as pd
+import requests
 import streamlit as st
 
 # ---------------------------------------------------------------
@@ -77,6 +78,50 @@ GUIDE_SOURCES = ("Sources: IEEE C57.104-2019 status levels; Zhang, IEEE Electric
                  "Draft guide, to be reviewed by a senior maintenance engineer.")
 
 
+
+# ---------------------------------------------------------------
+# Agent settings (FICTIONAL demo people and companies)
+# ---------------------------------------------------------------
+APP_URL = "https://ghost-engineer-ai-tvlqzlkfyxvsfsx4e6vubz.streamlit.app/"
+
+# Equipment ID prefix -> department
+DEPARTMENTS = {"TR": "Transformers / HV", "SWG": "Transformers / HV", "LVP": "Low Voltage",
+               "UPS": "UPS", "GEN": "Generators", "AC": "HVAC", "RTU": "SCADA"}
+
+# Department -> responsible engineer (demo names; in real use: a department channel, see Privacy)
+ENGINEERS = {"Transformers / HV": "Eng. A (demo)", "Low Voltage": "Eng. B (demo)", "UPS": "Eng. C (demo)",
+             "Generators": "Eng. D (demo)", "HVAC": "Eng. E (demo)", "SCADA": "Eng. F (demo)"}
+
+# Equipment -> maintenance vendor and contact (demo)
+VENDORS = {
+    "TR-01": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "TR-02": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "TR-03": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "TR-04": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "TR-05": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "SWG-01": ("Demo Switchgear Agent", "+965 0000 1002 (demo)"),
+    "LVP-01": ("Demo LV Panels Co.", "+965 0000 1003 (demo)"),
+    "UPS-01": ("Demo UPS Service", "+965 0000 1004 (demo)"),
+    "GEN-01": ("Demo Generator Service", "+965 0000 1005 (demo)"),
+}
+
+# Problem -> tools to bring (draft; Rawan reviews and completes from field experience)
+TOOLS = {
+    "Electrical": ["Oil sampling kit", "Insulation resistance tester (Megger)", "TTR set", "Winding resistance meter"],
+    "Thermal": ["Thermal (IR) camera", "Oil sampling kit", "Winding resistance meter"],
+    "Possible partial discharge (H2 elevated)": ["Oil sampling kit", "Partial discharge detector"],
+    "Possible paper insulation degradation": ["Oil sampling kit (sample for furan analysis)"],
+    "Turns ratio": ["TTR set", "Winding resistance meter", "Oil sampling kit"],
+    "Insulation resistance": ["Insulation resistance tester (Megger)", "Cleaning and drying kit"],
+    "VCB trip test": ["Circuit breaker timer / analyser", "Mechanism lubrication kit"],
+    "Battery discharge test": ["Battery analyser / load bank", "Multimeter"],
+}
+ALWAYS_BRING = ["PPE", "Permit to work"]
+
+LEVEL_ORDER = {"critical": 0, "warning": 1, "info": 2}
+LEVEL_LABEL = {"critical": "🔴 CRITICAL", "warning": "🟠 WARNING", "info": "🔵 INFO"}
+LEVEL_AR = {"critical": "🔴 حرج", "warning": "🟠 تنبيه", "info": "🔵 معلومة"}
+
 # ---------------------------------------------------------------
 # 2) Demo database (FICTIONAL data, realistic Kuwait 11 kV / 433 V, 50 Hz system)
 # ---------------------------------------------------------------
@@ -89,6 +134,8 @@ EQUIPMENT = [
     ("TR-05", "Distribution transformer 11/0.433 kV, 1000 kVA, ONAN", "Demo Manufacturer A", 2005, "Substation S2 (demo)", 3),
     ("SWG-01", "11 kV switchgear (VCB panel)", "Demo Manufacturer C", 2012, "Substation S1 (demo)", 3),
     ("LVP-01", "LV distribution panel 433 V", "Demo Manufacturer D", 2015, "Substation S1 (demo)", 3),
+    ("UPS-01", "UPS 60 kVA with battery bank", "Demo Manufacturer E", 2017, "Substation S1 (demo)", 3),
+    ("GEN-01", "Diesel generator 500 kVA, 433 V", "Demo Manufacturer F", 2010, "Substation S2 (demo)", 3),
 ]
 
 TEST_RESULTS = [
@@ -108,6 +155,9 @@ TEST_RESULTS = [
     ("LVP-01", "2026-05-20", "Insulation resistance (Megger)", "Fail",
      "Low insulation resistance on one outgoing circuit: isolate the circuit, inspect for moisture, dust or cable damage, clean and dry, then repeat the Megger test. Do not energize before a Pass."),
     ("LVP-01", "2026-05-27", "Insulation resistance (Megger), retest after cleaning", "Pass", "Acceptable after cleaning and drying."),
+    ("UPS-01", "2026-10-05", "Battery discharge test", "Fail",
+     "Backup time below the required duration: check battery blocks (voltage, internal resistance), replace weak blocks, then repeat the discharge test."),
+    ("GEN-01", "2026-11-02", "Monthly load run test", "Pass", ""),
 ]
 
 DGA_SAMPLES = [
@@ -203,6 +253,154 @@ def diagnose(gases, status, model):
     return {"App Result": "ML diagnosis", "ML Type": str(ml_type), "Confidence": round(float(confidence), 2)}
 
 
+
+# ---------------------------------------------------------------
+# Agent: scan the station, decide the alarm level, route, send
+# ---------------------------------------------------------------
+def department_of(equipment_id):
+    return DEPARTMENTS.get(equipment_id.split("-")[0], "Unknown")
+
+
+def open_and_resolved_fails(tests):
+    """Return (open fails, resolved fails) from a test history table."""
+    open_f, resolved = [], []
+    for _, t in tests[tests["Result"] == "Fail"].iterrows():
+        base = t["Test"].split(",")[0].split(" (")[0]
+        later_pass = tests[(tests["Date"] > t["Date"]) & (tests["Result"] == "Pass") &
+                           (tests["Test"].str.startswith(base))]
+        (resolved if not later_pass.empty else open_f).append(t)
+    return open_f, resolved
+
+
+def scan_station(model):
+    """Look at every equipment and return one finding per equipment that needs attention."""
+    findings = []
+    for eq_id in query("SELECT equipment_id FROM equipment")["equipment_id"]:
+        problems, tools, levels = [], [], []
+
+        # a) test results
+        tests = query("SELECT test_date AS Date, test_type AS Test, result AS Result, notes AS Notes "
+                      "FROM test_results WHERE equipment_id = ? ORDER BY test_date", (eq_id,))
+        open_f, resolved = open_and_resolved_fails(tests)
+        for t in open_f:
+            base = t["Test"].split(",")[0].split(" (")[0]
+            danger = "Do not energize" in t["Notes"] or "Do not return to service" in t["Notes"]
+            levels.append("critical" if danger else "warning")
+            problems.append(f"{t['Test']} FAILED on {t['Date']}. {t['Notes']}")
+            tools += TOOLS.get(base, [])
+        for t in resolved:
+            levels.append("info")
+            problems.append(f"{t['Test']} failed on {t['Date']} but passed on retest.")
+
+        # b) latest DGA sample (transformers only)
+        dga = query("SELECT * FROM dga_samples WHERE equipment_id = ? ORDER BY sample_date DESC", (eq_id,))
+        if not dga.empty:
+            d = dga.iloc[0]
+            gases = {g: float(d[g]) for g in GAS_COLUMNS}
+            oil_type, _ = oil_type_from_ratio(d["Oxygen"], d["Nitrogen"])
+            status = gas_status(gases, oil_type)
+            result = diagnose(gases, status, model)
+            if result["App Result"] != "No fault indication":
+                key = result["ML Type"] if result["App Result"] == "ML diagnosis" else result["App Result"]
+                # Acetylene High = active arcing, the most severe DGA condition (engineer guide)
+                levels.append("critical" if status["Acetylene"] == "High" else "warning")
+                text = (f"Possible {key} fault ({result['Confidence']:.0%} model confidence)"
+                        if result["App Result"] == "ML diagnosis" else key)
+                elevated = ", ".join(FORMULA[g] for g in GAS_COLUMNS if status[g] != "Normal")
+                problems.append(f"DGA {d['sample_date']}: {text}. Elevated: {elevated}.")
+                tools += TOOLS.get(key, [])
+
+        if problems:
+            level = min(levels, key=lambda lv: LEVEL_ORDER[lv])
+            dept = department_of(eq_id)
+            vendor, contact = VENDORS.get(eq_id, ("Not in directory", "-"))
+            findings.append({
+                "equipment_id": eq_id, "level": level, "department": dept,
+                "engineer": ENGINEERS.get(dept, "-"), "vendor": vendor, "contact": contact,
+                "problems": problems,
+                "tools": list(dict.fromkeys(tools)) + (ALWAYS_BRING if level != "info" else []),
+            })
+    return sorted(findings, key=lambda f: LEVEL_ORDER[f["level"]])
+
+
+def alert_text(f):
+    """Short alert (privacy): no problem details or location in the message, only a link."""
+    link = f"{APP_URL}?id={f['equipment_id']}"
+    return (f"{LEVEL_LABEL[f['level']]} | {f['equipment_id']}\n"
+            f"{LEVEL_AR[f['level']]} | {f['equipment_id']}\n"
+            f"Dept / القسم: {f['department']}\n"
+            f"Open Ghost Engineer for details / افتح التطبيق للتفاصيل:\n{link}")
+
+
+def get_secret(name):
+    try:
+        return st.secrets[name]
+    except Exception:
+        return None
+
+
+def send_alert(text, level):
+    """Send one Telegram message. Swap only this function to use WhatsApp or a phone call later."""
+    token = get_secret("TELEGRAM_TOKEN_CRITICAL" if level == "critical" else "TELEGRAM_TOKEN")
+    chat_id = get_secret("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    try:
+        r = requests.post(url, data={"chat_id": chat_id, "text": text,
+                                     "disable_notification": level == "info"}, timeout=10)
+        return bool(r.json().get("ok"))
+    except Exception:
+        return False
+
+
+def agent_page(model):
+    st.subheader("🤖 Maintenance monitoring agent")
+    st.caption("Reads the recorded test results and DGA samples in the database (not live sensors), "
+               "decides the alarm level, finds the responsible department and sends a short alert. "
+               "People and companies are fictional demo data.")
+    send = st.checkbox("Send Telegram alerts", value=True)
+    if not st.button("Run agent", type="primary", width="stretch"):
+        return
+
+    findings = scan_station(model)
+    if not findings:
+        st.success("✅ No equipment needs attention.")
+        return
+
+    n_crit = sum(f["level"] == "critical" for f in findings)
+    if n_crit:
+        st.error(f"🚨 {n_crit} CRITICAL item(s): attend now.")
+        try:
+            st.audio("ghost_critical_alarm.mp3", autoplay=True)
+        except Exception:
+            pass
+
+    summary = pd.DataFrame([{"Level": LEVEL_LABEL[f["level"]], "Equipment": f["equipment_id"],
+                             "Department": f["department"], "Engineer": f["engineer"]} for f in findings])
+    st.dataframe(summary, hide_index=True, width="stretch")
+
+    for f in findings:
+        with st.expander(f"{LEVEL_LABEL[f['level']]}  {f['equipment_id']}  ({f['department']})",
+                         expanded=f["level"] == "critical"):
+            st.markdown("**Problems:**\n" + "\n".join(f"- {p}" for p in f["problems"]))
+            st.markdown(f"**Responsible:** {f['engineer']}, {f['department']}  \n"
+                        f"**Maintenance vendor:** {f['vendor']}, {f['contact']}")
+            if f["tools"]:
+                st.markdown("**🧰 Bring:** " + ", ".join(f["tools"]))
+            st.link_button("Open equipment page", f"?id={f['equipment_id']}")
+
+    if send:
+        sent = [send_alert(alert_text(f), f["level"]) for f in findings]
+        if all(sent):
+            st.success(f"📱 {len(sent)} alert(s) sent to Telegram.")
+        elif any(sent):
+            st.warning(f"📱 {sum(sent)} of {len(sent)} alerts sent. Check the bots and secrets.")
+        else:
+            st.warning("📱 Telegram not configured or not reachable: alerts shown here only. "
+                       "Add TELEGRAM_TOKEN, TELEGRAM_TOKEN_CRITICAL and TELEGRAM_CHAT_ID to the app Secrets.")
+
+
 # ---------------------------------------------------------------
 # 4) Page parts
 # ---------------------------------------------------------------
@@ -270,6 +468,10 @@ def equipment_page(equipment_id, model):
     c1.markdown(f"**Type:** {row['equipment_type']}  \n**Manufacturer:** {row['manufacturer']}")
     c2.markdown(f"**Manufacture year:** {row['manufacture_year']}  \n**Location:** {row['location']}  \n"
                 f"**Phases:** {row['phases']}")
+    dept = department_of(equipment_id)
+    vendor, contact = VENDORS.get(equipment_id, ("Not in directory", "-"))
+    st.markdown(f"**Department:** {dept} · **Responsible:** {ENGINEERS.get(dept, '-')}  \n"
+                f"**Maintenance vendor:** {vendor}, {contact}")
 
     st.subheader("Test history")
     tests = query("SELECT test_date AS Date, test_type AS Test, result AS Result, notes AS \"Recommended action\" "
@@ -329,7 +531,8 @@ def manual_page(model):
 def main():
     st.set_page_config(page_title="Ghost Engineer AI", page_icon="⚡", layout="centered")
     st.title("⚡ Ghost Engineer AI")
-    st.caption("Transformer fault diagnosis from Dissolved Gas Analysis (DGA). "
+    st.caption("Substation maintenance assistant: transformer fault diagnosis from Dissolved Gas Analysis (DGA), "
+               "test records and an alert agent. "
                "Research prototype for a bootcamp capstone. Not a replacement for engineering judgement.")
 
     build_database()
@@ -344,8 +547,10 @@ def main():
         st.link_button("⬅ All equipment / manual input", "?")
     else:
         ids = query("SELECT equipment_id FROM equipment")["equipment_id"].tolist()
-        choice = st.selectbox("Open an equipment page (demo)", ["Manual DGA input"] + ids)
-        if choice == "Manual DGA input":
+        choice = st.selectbox("Open a page (demo)", ["🤖 Agent: scan the station", "Manual DGA input"] + ids)
+        if choice == "🤖 Agent: scan the station":
+            agent_page(model)
+        elif choice == "Manual DGA input":
             manual_page(model)
         else:
             equipment_page(choice, model)
