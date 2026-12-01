@@ -372,7 +372,7 @@ def agent_page(model):
     if n_crit:
         st.error(f"🚨 {n_crit} CRITICAL item(s): attend now.")
         try:
-            st.audio("ghost_critical_alarm.mp3", autoplay=True)
+            st.audio("ghost_critical_alarm_1.mp3", autoplay=True)
         except Exception:
             pass
 
