@@ -1,0 +1,804 @@
+"""
+Ghost Engineer AI - Transformer DGA diagnosis + equipment pages (research prototype)
+Files needed in the repo: app_capstone.py, ghost_rf.joblib, requirements.txt
+
+Open an equipment page with a link like:  https://<your-app>.streamlit.app/?id=TR-01
+All equipment and test records below are FICTIONAL DEMO DATA.
+"""
+import sqlite3
+from datetime import date, datetime, time, timedelta
+
+import joblib
+import pandas as pd
+import requests
+import streamlit as st
+
+# ---------------------------------------------------------------
+# 1) Settings (copied from the capstone notebook)
+# ---------------------------------------------------------------
+GAS_COLUMNS = ["Hydrogen", "Methane", "Ethane", "Ethylene",
+               "Acetylene", "Carbon Monoxide", "Carbon Dioxide"]
+GASES_5 = ["Hydrogen", "Methane", "Ethane", "Ethylene", "Acetylene"]   # model inputs
+HYDROCARBONS = ["Methane", "Ethane", "Ethylene", "Acetylene"]
+PAPER_GASES = ["Carbon Monoxide", "Carbon Dioxide"]
+
+FORMULA = {"Hydrogen": "H₂", "Methane": "CH₄", "Ethane": "C₂H₆", "Ethylene": "C₂H₄",
+           "Acetylene": "C₂H₂", "Carbon Monoxide": "CO", "Carbon Dioxide": "CO₂"}
+
+# IEEE C57.104-2019 limits, unknown age (Bustamante et al., Energies 2020, Tables 1 and 2)
+LIMITS = {
+    "Sealed": {
+        "p90": {"Hydrogen": 80, "Methane": 90, "Ethane": 90, "Ethylene": 50,
+                "Acetylene": 1, "Carbon Monoxide": 900, "Carbon Dioxide": 9000},
+        "p95": {"Hydrogen": 200, "Methane": 150, "Ethane": 175, "Ethylene": 100,
+                "Acetylene": 2, "Carbon Monoxide": 1100, "Carbon Dioxide": 12500},
+    },
+    "Free-breathing": {
+        "p90": {"Hydrogen": 40, "Methane": 20, "Ethane": 15, "Ethylene": 50,
+                "Acetylene": 2, "Carbon Monoxide": 500, "Carbon Dioxide": 5000},
+        "p95": {"Hydrogen": 90, "Methane": 50, "Ethane": 40, "Ethylene": 100,
+                "Acetylene": 7, "Carbon Monoxide": 600, "Carbon Dioxide": 7000},
+    },
+}
+
+DB_PATH = "ghost_demo.db"
+
+# ---------------------------------------------------------------
+# Engineer action guide (from the project's sourced maintenance guide).
+# Supports the engineer; does not replace site procedures or the manufacturer's instructions.
+# ---------------------------------------------------------------
+GUIDE = {
+    "No fault indication": [
+        "Continue the routine DGA sampling schedule (IEEE C57.104-2019, Status 1).",
+    ],
+    "Thermal": [
+        "Resample the oil to confirm the result before acting (IEEE C57.104-2019, Status 2).",
+        "Typical causes: bad connections in leads or the tap changer, stray current paths or stray magnetic flux.",
+        "In service: IR thermography under load to find hot spots and bad connections.",
+        "Out of service: winding (DC) resistance, turns ratio (TTR), short-circuit impedance, power factor / tan δ.",
+    ],
+    "Electrical": [
+        "Acetylene indicates high-energy arcing, the most severe condition. Even low levels need attention.",
+        "Resample weekly to check whether acetylene is still being produced.",
+        "If acetylene keeps increasing, there is an active internal arc: plan to take the transformer out of service.",
+        "Follow-up tests: insulation resistance (Megger), power factor / capacitance, turns ratio (TTR), winding resistance, FRA.",
+    ],
+    "Possible partial discharge (H2 elevated)": [
+        "Resample the oil to confirm the result (IEEE C57.104-2019, Status 2).",
+        "Follow-up: partial discharge measurement and localisation; power factor / capacitance tests.",
+        "Note: hydrogen can also come from other sources, so confirm before acting.",
+    ],
+    "Possible paper insulation degradation": [
+        "First check the sampling: air exposure or an air bubble can raise CO₂.",
+        "Check the CO₂/CO ratio: between 3 and 10 is usual; outside this range suggests excessive paper degradation.",
+        "Confirm with furan analysis (2-furaldehyde, ASTM D5837): furans come only from paper degradation.",
+    ],
+}
+GUIDE_SOURCES = ("Sources: IEEE C57.104-2019 status levels; Zhang, IEEE Electrical Insulation Magazine 2008; "
+                 "Reinhausen condition assessment basics; Munich Re HSB; KIT IEH; IEC TR 62874. "
+                 "Draft guide, to be reviewed by a senior maintenance engineer.")
+
+
+
+# ---------------------------------------------------------------
+# Agent settings (FICTIONAL demo people and companies)
+# ---------------------------------------------------------------
+APP_URL = "https://ghost-engineer-ai-tvlqzlkfyxvsfsx4e6vubz.streamlit.app/"
+
+# Equipment ID prefix -> department
+DEPARTMENTS = {"TR": "Transformers / HV", "SWG": "Transformers / HV", "LVP": "Low Voltage",
+               "UPS": "UPS", "GEN": "Generators", "AC": "HVAC", "RTU": "SCADA"}
+
+# Department -> responsible engineer (demo names; in real use: a department channel, see Privacy)
+ENGINEERS = {"Transformers / HV": "Eng. Abdullah (demo)", "Low Voltage": "Eng. Noura (demo)",
+             "UPS": "Eng. Yousef (demo)", "Generators": "Eng. Hamad (demo)",
+             "HVAC": "Eng. Maryam (demo)", "SCADA": "Eng. Khaled (demo)"}
+
+# Equipment -> maintenance vendor and contact (demo)
+VENDORS = {
+    "TR-01": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "TR-02": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "TR-03": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "TR-04": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "TR-05": ("Demo Transformer Service Co.", "+965 0000 1001 (demo)"),
+    "SWG-01": ("Demo Switchgear Agent", "+965 0000 1002 (demo)"),
+    "SWG-02": ("Demo Switchgear Agent", "+965 0000 1002 (demo)"),
+    "SWG-03": ("Demo Switchgear Agent", "+965 0000 1002 (demo)"),
+    "LVP-01": ("Demo LV Panels Co.", "+965 0000 1003 (demo)"),
+    "UPS-01": ("Demo UPS Service", "+965 0000 1004 (demo)"),
+    "GEN-01": ("Demo Generator Service", "+965 0000 1005 (demo)"),
+}
+
+# Problem -> tools to bring (draft; Rawan reviews and completes from field experience)
+TOOLS = {
+    "Electrical": ["Oil sampling kit", "Insulation resistance tester (Megger)", "TTR set", "Winding resistance meter"],
+    "Thermal": ["Thermal (IR) camera", "Oil sampling kit", "Winding resistance meter"],
+    "Possible partial discharge (H2 elevated)": ["Oil sampling kit", "Partial discharge detector"],
+    "Possible paper insulation degradation": ["Oil sampling kit (sample for furan analysis)"],
+    "Turns ratio": ["TTR set", "Winding resistance meter", "Oil sampling kit"],
+    "Insulation resistance": ["Insulation resistance tester (Megger)", "Cleaning and drying kit"],
+    "VCB trip test": ["Circuit breaker timer / analyser", "Mechanism lubrication kit"],
+    "Battery discharge test": ["Battery analyser / load bank", "Multimeter"],
+}
+ALWAYS_BRING = ["PPE", "Permit to work"]
+
+LEVEL_ORDER = {"critical": 0, "warning": 1, "info": 2}
+LEVEL_LABEL = {"critical": "🔴 CRITICAL", "warning": "🟠 WARNING", "info": "🔵 INFO"}
+LEVEL_AR = {"critical": "🔴 حرج", "warning": "🟠 تنبيه", "info": "🔵 معلومة"}
+
+# ---------------------------------------------------------------
+# 2) Demo database (FICTIONAL data, realistic Kuwait 11 kV / 433 V, 50 Hz system)
+# ---------------------------------------------------------------
+EQUIPMENT = [
+    # equipment_id, equipment_type, manufacturer, manufacture_year, location, phases
+    ("TR-01", "Distribution transformer 11/0.433 kV, 1000 kVA, ONAN", "Demo Manufacturer A", 2012, "Substation S1 (demo)", 3),
+    ("TR-02", "Distribution transformer 11/0.433 kV, 1500 kVA, ONAN", "Demo Manufacturer B", 2008, "Substation S2 (demo)", 3),
+    ("TR-03", "Distribution transformer 11/0.433 kV, 1000 kVA, ONAN", "Demo Manufacturer A", 2016, "Substation S3 (demo)", 3),
+    ("TR-04", "Distribution transformer 11/0.433 kV, 1500 kVA, ONAN", "Demo Manufacturer B", 2019, "Substation S3 (demo)", 3),
+    ("TR-05", "Distribution transformer 11/0.433 kV, 1000 kVA, ONAN", "Demo Manufacturer A", 2005, "Substation S2 (demo)", 3),
+    ("SWG-01", "11 kV switchgear (VCB panel)", "Demo Manufacturer C", 2012, "Substation S1 (demo)", 3),
+    ("SWG-02", "11 kV switchgear (VCB panel)", "Demo Manufacturer C", 2008, "Substation S2 (demo)", 3),
+    ("SWG-03", "11 kV switchgear (VCB panel)", "Demo Manufacturer C", 2016, "Substation S3 (demo)", 3),
+    ("LVP-01", "LV distribution panel 433 V", "Demo Manufacturer D", 2015, "Substation S1 (demo)", 3),
+    ("UPS-01", "UPS 60 kVA with battery bank", "Demo Manufacturer E", 2017, "Substation S1 (demo)", 3),
+    ("GEN-01", "Diesel generator 500 kVA, 433 V", "Demo Manufacturer F", 2010, "Substation S2 (demo)", 3),
+]
+
+TEST_RESULTS = [
+    # equipment_id, test_date, test_type, result, notes
+    ("TR-01", "2026-03-10", "Insulation resistance (Megger), HV-LV", "Pass", ""),
+    ("TR-01", "2026-03-10", "Turns ratio (TTR), expected ≈ 25.4", "Pass", ""),
+    ("TR-02", "2026-02-18", "Insulation resistance (Megger), HV-LV", "Pass", ""),
+    ("TR-03", "2026-04-12", "Insulation resistance (Megger), HV-LV", "Pass", ""),
+    ("TR-04", "2026-01-25", "Insulation resistance (Megger), HV-LV", "Pass", ""),
+    ("TR-04", "2026-01-25", "Turns ratio (TTR), expected ≈ 25.4", "Pass", ""),
+    ("TR-05", "2026-06-08", "Insulation resistance (Megger), HV-LV", "Pass", ""),
+    ("TR-05", "2026-06-08", "Turns ratio (TTR), expected ≈ 25.4", "Fail",
+     "Ratio outside ±0.5% of nameplate on one phase: possible shorted turns or wrong tap position. Check tap position, repeat TTR, measure winding resistance, take an oil sample for DGA. Do not energize until the cause is found."),
+    ("SWG-01", "2026-04-02", "VCB trip test (operating time)", "Fail",
+     "Operating time above the manufacturer limit: check the operating mechanism (lubrication, springs, trip coil and its supply), adjust, then repeat the trip test. Do not return to service before a Pass."),
+    ("SWG-01", "2026-04-09", "VCB trip test (operating time), retest after maintenance", "Pass", "Within manufacturer limit after maintenance."),
+    ("LVP-01", "2026-05-20", "Insulation resistance (Megger)", "Fail",
+     "Low insulation resistance on one outgoing circuit: isolate the circuit, inspect for moisture, dust or cable damage, clean and dry, then repeat the Megger test. Do not energize before a Pass."),
+    ("LVP-01", "2026-05-27", "Insulation resistance (Megger), retest after cleaning", "Pass", "Acceptable after cleaning and drying."),
+    ("UPS-01", "2026-10-05", "Battery discharge test", "Fail",
+     "Backup time below the required duration: check battery blocks (voltage, internal resistance), replace weak blocks, then repeat the discharge test."),
+    ("GEN-01", "2026-11-02", "Monthly load run test", "Pass", ""),
+    ("SWG-02", "2026-03-18", "VCB trip test (operating time)", "Pass", ""),
+    ("SWG-03", "2026-05-11", "VCB trip test (operating time)", "Pass", ""),
+]
+
+DGA_SAMPLES = [
+    # equipment_id, sample_date, H2, CH4, C2H6, C2H4, C2H2, CO, CO2, O2, N2  (ppm, demo values)
+    ("TR-01", "2026-09-15", 30, 10, 5, 8, 20, 300, 2500, 15000, 50000),     # Acetylene high -> ML (arcing?)
+    ("TR-02", "2026-08-20", 25, 10, 8, 5, 0, 950, 6000, 1000, 40000),       # only CO elevated -> paper
+    ("TR-03", "2026-07-30", 150, 15, 10, 5, 0, 400, 3000, 1500, 45000),     # only H2 elevated -> partial discharge
+    ("TR-04", "2026-07-30", 20, 8, 6, 4, 0, 250, 2000, 16000, 52000),       # all normal -> no fault
+    ("TR-05", "2026-06-15", 20, 60, 30, 120, 0, 450, 4000, 14000, 50000),   # CH4, C2H6, C2H4 high -> ML (thermal?)
+]
+
+
+def build_database():
+    """Create the SQLite tables and fill them with the demo data (safe to run every time)."""
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    for table in ["dga_samples", "test_results", "equipment"]:
+        cur.execute(f"DROP TABLE IF EXISTS {table}")
+    cur.execute("""CREATE TABLE IF NOT EXISTS equipment (
+        equipment_id TEXT PRIMARY KEY, equipment_type TEXT, manufacturer TEXT,
+        manufacture_year INTEGER, location TEXT, phases INTEGER)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS test_results (
+        test_id INTEGER PRIMARY KEY AUTOINCREMENT, equipment_id TEXT, test_date TEXT,
+        test_type TEXT, result TEXT, notes TEXT,
+        FOREIGN KEY (equipment_id) REFERENCES equipment(equipment_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS dga_samples (
+        sample_id INTEGER PRIMARY KEY AUTOINCREMENT, equipment_id TEXT, sample_date TEXT,
+        Hydrogen REAL, Methane REAL, Ethane REAL, Ethylene REAL, Acetylene REAL,
+        "Carbon Monoxide" REAL, "Carbon Dioxide" REAL, Oxygen REAL, Nitrogen REAL,
+        FOREIGN KEY (equipment_id) REFERENCES equipment(equipment_id))""")
+
+    cur.executemany("INSERT INTO equipment VALUES (?, ?, ?, ?, ?, ?)", EQUIPMENT)
+    cur.executemany("INSERT INTO test_results (equipment_id, test_date, test_type, result, notes) "
+                    "VALUES (?, ?, ?, ?, ?)", TEST_RESULTS)
+    cur.executemany("""INSERT INTO dga_samples (equipment_id, sample_date, Hydrogen, Methane, Ethane,
+        Ethylene, Acetylene, "Carbon Monoxide", "Carbon Dioxide", Oxygen, Nitrogen)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", DGA_SAMPLES)
+    con.commit()
+    con.close()
+
+
+def query(sql, params=()):
+    con = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query(sql, con, params=params)
+    con.close()
+    return df
+
+
+# ---------------------------------------------------------------
+# 3) Diagnosis logic (same rules as the notebook, no Streamlit inside)
+# ---------------------------------------------------------------
+def oil_type_from_ratio(oxygen, nitrogen):
+    """O2/N2 <= 0.2 -> Sealed, otherwise Free-breathing."""
+    ratio = oxygen / nitrogen
+    return ("Sealed" if ratio <= 0.2 else "Free-breathing"), ratio
+
+
+def gas_status(gases, oil_type):
+    """Normal / Elevated / High for each gas, against the IEEE limits."""
+    status = {}
+    for gas in GAS_COLUMNS:
+        p90 = LIMITS[oil_type]["p90"][gas]
+        p95 = LIMITS[oil_type]["p95"][gas]
+        if gases[gas] > p95:
+            status[gas] = "High"
+        elif gases[gas] > p90:
+            status[gas] = "Elevated"
+        else:
+            status[gas] = "Normal"
+    return status
+
+
+def diagnose(gases, status, model):
+    """The 4 rules of the decision function."""
+    elevated = [g for g in GAS_COLUMNS if status[g] != "Normal"]
+
+    # Rule 1: nothing elevated -> do not call the model
+    if len(elevated) == 0:
+        return {"App Result": "No fault indication", "ML Type": None, "Confidence": None}
+
+    # Rule 2: only CO / CO2 elevated
+    if all(g in PAPER_GASES for g in elevated):
+        return {"App Result": "Possible paper insulation degradation", "ML Type": None, "Confidence": None}
+
+    # Rule 3: H2 elevated, all 4 hydrocarbons Normal
+    if "Hydrogen" in elevated and not any(g in elevated for g in HYDROCARBONS):
+        return {"App Result": "Possible partial discharge (H2 elevated)", "ML Type": None, "Confidence": None}
+
+    # Rule 4: call the ML model
+    x = pd.DataFrame([{g: float(gases[g]) for g in GASES_5}])
+    ml_type = model.predict(x)[0]
+    confidence = model.predict_proba(x).max()
+    return {"App Result": "ML diagnosis", "ML Type": str(ml_type), "Confidence": round(float(confidence), 2)}
+
+
+
+# ---------------------------------------------------------------
+# Agent: scan the station, decide the alarm level, route, send
+# ---------------------------------------------------------------
+def department_of(equipment_id):
+    return DEPARTMENTS.get(equipment_id.split("-")[0], "Unknown")
+
+
+def open_and_resolved_fails(tests):
+    """Return (open fails, resolved fails) from a test history table."""
+    open_f, resolved = [], []
+    for _, t in tests[tests["Result"] == "Fail"].iterrows():
+        base = t["Test"].split(",")[0].split(" (")[0]
+        later_pass = tests[(tests["Date"] > t["Date"]) & (tests["Result"] == "Pass") &
+                           (tests["Test"].str.startswith(base))]
+        (resolved if not later_pass.empty else open_f).append(t)
+    return open_f, resolved
+
+
+def scan_station(model):
+    """Look at every equipment and return one finding per equipment that needs attention."""
+    findings = []
+    for eq_id in query("SELECT equipment_id FROM equipment")["equipment_id"]:
+        problems, tools, levels = [], [], []
+
+        # a) test results
+        tests = query("SELECT test_date AS Date, test_type AS Test, result AS Result, notes AS Notes "
+                      "FROM test_results WHERE equipment_id = ? ORDER BY test_date", (eq_id,))
+        open_f, resolved = open_and_resolved_fails(tests)
+        for t in open_f:
+            base = t["Test"].split(",")[0].split(" (")[0]
+            danger = "Do not energize" in t["Notes"] or "Do not return to service" in t["Notes"]
+            levels.append("critical" if danger else "warning")
+            problems.append(f"{t['Test']} FAILED on {t['Date']}. {t['Notes']}")
+            tools += TOOLS.get(base, [])
+        for t in resolved:
+            levels.append("info")
+            problems.append(f"{t['Test']} failed on {t['Date']} but passed on retest.")
+
+        # b) latest DGA sample (transformers only)
+        dga = query("SELECT * FROM dga_samples WHERE equipment_id = ? ORDER BY sample_date DESC", (eq_id,))
+        if not dga.empty:
+            d = dga.iloc[0]
+            gases = {g: float(d[g]) for g in GAS_COLUMNS}
+            oil_type, _ = oil_type_from_ratio(d["Oxygen"], d["Nitrogen"])
+            status = gas_status(gases, oil_type)
+            result = diagnose(gases, status, model)
+            if result["App Result"] != "No fault indication":
+                key = result["ML Type"] if result["App Result"] == "ML diagnosis" else result["App Result"]
+                # Acetylene High = active arcing, the most severe DGA condition (engineer guide)
+                levels.append("critical" if status["Acetylene"] == "High" else "warning")
+                text = (f"Possible {key} fault ({result['Confidence']:.0%} model confidence)"
+                        if result["App Result"] == "ML diagnosis" else key)
+                elevated = ", ".join(FORMULA[g] for g in GAS_COLUMNS if status[g] != "Normal")
+                problems.append(f"DGA {d['sample_date']}: {text}. Elevated: {elevated}.")
+                tools += TOOLS.get(key, [])
+
+        if problems:
+            level = min(levels, key=lambda lv: LEVEL_ORDER[lv])
+            dept = department_of(eq_id)
+            vendor, contact = VENDORS.get(eq_id, ("Not in directory", "-"))
+            findings.append({
+                "equipment_id": eq_id, "level": level, "department": dept,
+                "engineer": ENGINEERS.get(dept, "-"), "vendor": vendor, "contact": contact,
+                "problems": problems,
+                "tools": list(dict.fromkeys(tools)) + (ALWAYS_BRING if level != "info" else []),
+            })
+    return sorted(findings, key=lambda f: LEVEL_ORDER[f["level"]])
+
+
+def alert_text(f):
+    """Short alert (privacy): no problem details or location in the message, only a link."""
+    link = f"{APP_URL}?id={f['equipment_id']}"
+    return (f"{LEVEL_LABEL[f['level']]} | {f['equipment_id']}\n"
+            f"{LEVEL_AR[f['level']]} | {f['equipment_id']}\n"
+            f"Dept / القسم: {f['department']}\n"
+            f"Open Ghost Engineer for details / افتح التطبيق للتفاصيل:\n{link}")
+
+
+def get_secret(name):
+    try:
+        return st.secrets[name]
+    except Exception:
+        return None
+
+
+def send_alert(text, level):
+    """Send one Telegram message. Swap only this function to use WhatsApp or a phone call later."""
+    token = get_secret("TELEGRAM_TOKEN_CRITICAL" if level == "critical" else "TELEGRAM_TOKEN")
+    chat_id = get_secret("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    try:
+        r = requests.post(url, data={"chat_id": chat_id, "text": text,
+                                     "disable_notification": level == "info"}, timeout=10)
+        return bool(r.json().get("ok"))
+    except Exception:
+        return False
+
+
+def agent_page(model):
+    st.subheader("🤖 Maintenance monitoring agent")
+    st.caption("Reads the recorded test results and DGA samples in the database (not live sensors), "
+               "decides the alarm level, finds the responsible department and sends a short alert. "
+               "People and companies are fictional demo data.")
+    send = st.checkbox("Send Telegram alerts", value=True)
+    if not st.button("Run agent", type="primary", width="stretch"):
+        return
+
+    findings = scan_station(model)
+    if not findings:
+        st.success("✅ No equipment needs attention.")
+        return
+
+    n_crit = sum(f["level"] == "critical" for f in findings)
+    if n_crit:
+        st.error(f"🚨 {n_crit} CRITICAL item(s): attend now.")
+        try:
+            st.audio("ghost_critical_alarm_1.mp3", autoplay=True)
+        except Exception:
+            pass
+
+    summary = pd.DataFrame([{"Level": LEVEL_LABEL[f["level"]], "Equipment": f["equipment_id"],
+                             "Department": f["department"], "Engineer": f["engineer"]} for f in findings])
+    st.dataframe(summary, hide_index=True, width="stretch")
+
+    for f in findings:
+        with st.expander(f"{LEVEL_LABEL[f['level']]}  {f['equipment_id']}  ({f['department']})",
+                         expanded=f["level"] == "critical"):
+            st.markdown("**Problems:**\n" + "\n".join(f"- {p}" for p in f["problems"]))
+            st.markdown(f"**Responsible:** {f['engineer']}, {f['department']}  \n"
+                        f"**Maintenance vendor:** {f['vendor']}, {f['contact']}")
+            if f["tools"]:
+                st.markdown("**🧰 Bring:** " + ", ".join(f["tools"]))
+            st.link_button("Open equipment page", f"?id={f['equipment_id']}")
+
+    if send:
+        sent = [send_alert(alert_text(f), f["level"]) for f in findings]
+        if all(sent):
+            st.success(f"📱 {len(sent)} alert(s) sent to Telegram.")
+        elif any(sent):
+            st.warning(f"📱 {sum(sent)} of {len(sent)} alerts sent. Check the bots and secrets.")
+        else:
+            st.warning("📱 Telegram not configured or not reachable: alerts shown here only. "
+                       "Add TELEGRAM_TOKEN, TELEGRAM_TOKEN_CRITICAL and TELEGRAM_CHAT_ID to the app Secrets.")
+
+
+
+# ---------------------------------------------------------------
+# Substation network (FICTIONAL demo layout, generic design)
+# 11 kV ring: Incomer A - S1 - S2 - S3 - Incomer B; radial transformers; LV with generator changeover and UPS
+# ---------------------------------------------------------------
+SOURCES = ["INC-A", "INC-B"]          # normal supply
+STANDBY = ["GEN-01"]                  # standby supply (changeover on LVP-01)
+RING = ["INC-A", "SWG-01", "SWG-02", "SWG-03", "INC-B"]
+LINKS = [  # (from, to, kind)
+    ("INC-A", "SWG-01", "ring"), ("SWG-01", "SWG-02", "ring"), ("SWG-02", "SWG-03", "ring"), ("SWG-03", "INC-B", "ring"),
+    ("SWG-01", "TR-01", "feeder"), ("SWG-02", "TR-02", "feeder"), ("SWG-02", "TR-05", "feeder"),
+    ("SWG-03", "TR-03", "feeder"), ("SWG-03", "TR-04", "feeder"),
+    ("TR-01", "LVP-01", "feeder"), ("GEN-01", "LVP-01", "standby"),
+    ("LVP-01", "UPS-01", "feeder"), ("UPS-01", "LOAD-CRIT", "feeder"), ("LVP-01", "LOAD-CRIT", "bypass"),
+    ("LVP-01", "LOAD-S1", "feeder"), ("TR-02", "LOAD-S2A", "feeder"), ("TR-05", "LOAD-S2B", "feeder"),
+    ("TR-03", "LOAD-S3A", "feeder"), ("TR-04", "LOAD-S3B", "feeder"),
+]
+LOADS = {"LOAD-CRIT": "Critical loads (IT, control) via UPS", "LOAD-S1": "Lighting and HVAC, S1",
+         "LOAD-S2A": "General loads, S2-A", "LOAD-S2B": "General loads, S2-B",
+         "LOAD-S3A": "General loads, S3-A", "LOAD-S3B": "General loads, S3-B"}
+NODE_LABEL = {"INC-A": "Incomer A\\n11 kV", "INC-B": "Incomer B\\n11 kV"}
+
+# Planned outage rules (from Rawan's field practice; generic department names, demo)
+NOTICE_DAYS = 7                        # notify the affected departments one week before
+WORK_START, WORK_END = time(7, 0), time(15, 0)   # official working hours (demo setting, adjust)
+LOAD_OWNERS = {"LOAD-CRIT": "IT and control systems", "LOAD-S1": "Building services",
+               "LOAD-S2A": "Operations department", "LOAD-S2B": "Operations department",
+               "LOAD-S3A": "Operations department", "LOAD-S3B": "Operations department"}
+ALWAYS_NOTIFY = ["Engineering department", "Planning and follow-up department", "Control room"]
+
+
+def reachable(starts, out_of_service, use_bypass=True):
+    """Nodes that can be reached from the start nodes without passing the item taken out.
+    Ring cables work both ways; feeders, standby and bypass only downstream."""
+    seen, stack = set(), [n for n in starts if n != out_of_service]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        for a, b, kind in LINKS:
+            if kind == "bypass" and not use_bypass:
+                continue
+            for x, y in ([(a, b), (b, a)] if kind == "ring" else [(a, b)]):
+                if x == n and y != out_of_service and y not in seen:
+                    stack.append(y)
+    return seen
+
+
+def outage_impact(out):
+    """What happens to each load if 'out' is taken out of service."""
+    normal = reachable(SOURCES, out)
+    with_gen = reachable(SOURCES + STANDBY, out)
+    ups_ok = "UPS-01" in with_gen and out != "UPS-01"
+    rows = []
+    for load, name in LOADS.items():
+        if load == "LOAD-CRIT":
+            if out == "UPS-01" and load in normal:
+                state = "🟠 Supplied through UPS bypass, no battery protection"
+            elif "UPS-01" in normal and ups_ok:
+                state = "🟢 Supplied (UPS online)"
+            elif ups_ok:
+                state = "🟡 On generator through UPS (battery covers the changeover)"
+            else:
+                state = "🔴 UPS battery only, limited time"
+        elif load in normal:
+            state = "🟢 Supplied"
+        elif load in with_gen:
+            state = "🟡 On generator (standby)"
+        else:
+            state = "🔴 No supply"
+        rows.append({"Load": name, "State": state})
+
+    notes = []
+    if out in RING:
+        notes.append("⚠️ The 11 kV ring is open: the remaining substations are fed from one side only. "
+                     "Another fault now could cut supply (no N-1 backup). Keep this shutdown short.")
+    if out == "GEN-01":
+        notes.append("⚠️ No standby generator for LVP-01 during this work.")
+    if out == "UPS-01":
+        notes.append("⚠️ Critical loads have no battery protection while the UPS is on bypass.")
+    lost = [r["Load"] for r in rows if r["State"].startswith("🔴")]
+    return rows, notes, lost
+
+
+def network_dot(out, levels):
+    """Graphviz drawing of the network, coloured by the agent's alarm level."""
+    color = {"critical": "#e8251a", "warning": "#f28c28", "info": "#3b82f6", None: "#2e9e5b"}
+    normal = reachable(SOURCES, out)
+    with_gen = reachable(SOURCES + STANDBY, out)
+    lines = ['digraph G {', 'rankdir=TB; bgcolor="transparent"; nodesep=0.35; ranksep=0.45;',
+             'node [shape=box style="rounded,filled" fontname="Helvetica" fontsize=11 fontcolor="white"];',
+             'edge [color="#888888" arrowsize=0.6];']
+    nodes = {n for a, b, _ in LINKS for n in (a, b)}
+    for n in sorted(nodes):
+        if n in LOADS:
+            on = n in normal or n in with_gen
+            label = LOADS[n].replace(", ", "\\n").replace(" via UPS", "\\nvia UPS")
+            lines.append(f'"{n}" [label="{label}" shape=note fillcolor="{"#5b6770" if on else "#b9c0c6"}"];')
+        elif n == out:
+            lines.append(f'"{n}" [label="{n}\\nOUT OF SERVICE" fillcolor="#9aa3ab" style="rounded,filled,dashed"];')
+        else:
+            label = NODE_LABEL.get(n, n)
+            shape = "ellipse" if n in SOURCES else ("circle" if n in STANDBY else "box")
+            lines.append(f'"{n}" [label="{label}" shape={shape} fillcolor="{color[levels.get(n)]}"];')
+    for a, b, kind in LINKS:
+        style = {"ring": 'penwidth=2.2 color="#444444" dir=none',
+                 "standby": 'style=dashed label=" standby" fontsize=9',
+                 "bypass": 'style=dotted label=" bypass" fontsize=9'}.get(kind, "")
+        lines.append(f'"{a}" -> "{b}" [{style}];')
+    lines.append('{rank=same; "INC-A"; "SWG-01"; "SWG-02"; "SWG-03"; "INC-B";}')
+    lines.append("}")
+    return "\n".join(lines)
+
+
+
+def outage_planner(out, rows, notes):
+    """Plan a maintenance shutdown: checks, who to notify, formal letter, notice."""
+    st.markdown("### 📋 Plan this shutdown")
+    c1, c2 = st.columns(2)
+    day = c1.date_input("Date", value=date.today() + timedelta(days=NOTICE_DAYS))
+    start = c2.time_input("Start time", value=time(16, 0))
+    c3, c4 = st.columns(2)
+    hours = c3.number_input("Duration (hours)", min_value=0.5, max_value=72.0, value=4.0, step=0.5)
+    purpose = c4.selectbox("Purpose", ["Preventive maintenance", "Corrective maintenance (repair)",
+                                       "Testing (Megger, TTR, trip test)", "Replacement / upgrade"])
+
+    begin = datetime.combine(day, start)
+    end = begin + timedelta(hours=float(hours))
+    days_ahead = (day - date.today()).days
+
+    # checks
+    if days_ahead < NOTICE_DAYS:
+        st.warning(f"⏰ Only {days_ahead} day(s) ahead: the affected departments must be notified "
+                   f"at least {NOTICE_DAYS} days before.")
+    else:
+        st.success(f"⏰ Notice period OK ({days_ahead} days ahead).")
+    in_hours = start < WORK_END and end.time() > WORK_START if end.date() == day else start < WORK_END
+    if in_hours:
+        st.warning(f"🕐 The shutdown overlaps working hours ({WORK_START:%H:%M}–{WORK_END:%H:%M}). "
+                   "Prefer a shutdown after working hours to reduce the impact.")
+    else:
+        st.success("🕐 Outside working hours.")
+
+    # who to notify
+    affected_loads = [load for load, r in zip(LOADS, rows) if not r["State"].startswith("🟢")]
+    notify = [LOAD_OWNERS[l] for l in affected_loads]
+    dept = department_of(out) if "-" in out and not out.startswith("INC") else "Transformers / HV"
+    notify += [f"{dept} section ({ENGINEERS.get(dept, '-')})"]
+    if any("generator" in r["State"] for r in rows):
+        notify.append(f"Generators section ({ENGINEERS['Generators']})")
+        st.info("🔋 Loads will move to the standby generator: test the generator before the shutdown.")
+    if any("UPS" in r["State"] and not r["State"].startswith("🟢") for r in rows):
+        notify.append(f"UPS section ({ENGINEERS['UPS']})")
+    notify = list(dict.fromkeys(notify + ALWAYS_NOTIFY))
+    st.markdown("**📞 Notify:**\n" + "\n".join(f"- {n}" for n in notify))
+
+    affected_txt = ", ".join(r["Load"] + " (" + r["State"][2:] + ")" for r in rows
+                             if not r["State"].startswith("🟢")) or "none (all loads stay supplied)"
+    affected_ar = "، ".join(r["Load"] for r in rows if not r["State"].startswith("🟢")) or "لا يوجد"
+    when_en = f"{begin:%d/%m/%Y} from {begin:%H:%M} to {end:%H:%M}" + (f" ({end:%d/%m/%Y})" if end.date() != day else "")
+    when_ar = f"{begin:%d/%m/%Y} من الساعة {begin:%H:%M} إلى الساعة {end:%H:%M}"
+    purpose_ar = {"Preventive maintenance": "صيانة وقائية", "Corrective maintenance (repair)": "صيانة تصحيحية (إصلاح)",
+                  "Testing (Megger, TTR, trip test)": "إجراء فحوصات (Megger, TTR, trip test)",
+                  "Replacement / upgrade": "استبدال / تطوير"}[purpose]
+    hours_ar = f"{hours:g} " + ("ساعات" if 3 <= hours <= 10 and float(hours).is_integer() else "ساعة")
+
+    letter_ar = (f"إلى: {'، '.join(notify)}\n\n"
+                 f"الموضوع: إشعار بفصل كهربائي مخطط (Shutdown)\n\n"
+                 f"تحية طيبة وبعد،\n"
+                 f"نحيطكم علماً بأنه سيتم فصل المعدة ({out}) يوم {when_ar}، "
+                 f"لمدة {hours_ar}، وذلك لغرض: {purpose_ar}.\n"
+                 f"الأحمال المتأثرة: {affected_ar}.\n"
+                 f"يرجى التكرم بالعلم واتخاذ اللازم.\n\n"
+                 f"وتفضلوا بقبول فائق الاحترام،\nقسم الصيانة الكهربائية")
+    letter_en = (f"To: {', '.join(notify)}\n\n"
+                 f"Subject: Notice of planned shutdown\n\n"
+                 f"Please be informed that {out} will be taken out of service on {when_en} "
+                 f"({hours:g} hours) for: {purpose}.\n"
+                 f"Affected loads: {affected_txt}.\n"
+                 + ("".join(f"Note: {n[2:].strip()}\n" for n in notes)) +
+                 f"\nElectrical Maintenance Section")
+    st.markdown("**✉️ Formal letter (draft, review before sending):**")
+    tab_ar, tab_en = st.tabs(["العربي", "English"])
+    tab_ar.code(letter_ar, language=None)
+    tab_en.code(letter_en, language=None)
+
+    st.markdown("**✅ Before switching:** shutdown approved · permit to work · isolation, earthing and lock-out · "
+                "generator tested (if used) · affected departments informed · follow the site switching procedure.")
+
+    if st.button("📱 Send shutdown notice", width="stretch"):
+        msg = (f"📋 PLANNED SHUTDOWN | {out}\n📋 فصل مخطط | {out}\n"
+               f"{when_en} ({hours:g} h) — {purpose}\n"
+               f"Open Ghost Engineer for details / افتح التطبيق للتفاصيل:\n{APP_URL}")
+        ok = send_alert(msg, "warning")
+        st.success("Shutdown notice sent.") if ok else st.warning("Telegram not configured: notice not sent.")
+
+
+def map_page(model):
+    st.subheader("🗺️ Substation map and shutdown impact")
+    st.caption("Fictional demo network with a generic design: an 11 kV ring with two incomers, "
+               "radial transformers, an LV panel with a standby generator, and a UPS with bypass.")
+    levels = {f["equipment_id"]: f["level"] for f in scan_station(model)}
+
+    items = ["None"] + [n for n in ["INC-A", "INC-B", "SWG-01", "SWG-02", "SWG-03", "TR-01", "TR-02",
+                                    "TR-03", "TR-04", "TR-05", "LVP-01", "GEN-01", "UPS-01"]]
+    out = st.selectbox("What if we take this item out of service for maintenance?", items)
+    out = None if out == "None" else out
+
+    st.graphviz_chart(network_dot(out, levels), width="stretch")
+    st.caption("Colours: 🔴 critical · 🟠 warning · 🔵 info · 🟢 no open problem · grey = out of service / "
+               "light grey load = no supply. Thick line = 11 kV ring cable.")
+
+    if out:
+        rows, notes, lost = outage_impact(out)
+        if lost:
+            st.error(f"Taking {out} out cuts supply to: " + ", ".join(lost))
+        else:
+            st.success(f"Taking {out} out keeps every load supplied.")
+        for n in notes:
+            st.warning(n)
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        outage_planner(out, rows, notes)
+
+
+# ---------------------------------------------------------------
+# 4) Page parts
+# ---------------------------------------------------------------
+@st.cache_resource
+def load_model():
+    return joblib.load("ghost_rf.joblib")
+
+
+def show_diagnosis(gases, oil_type, model):
+    """Per-gas table + result box."""
+    status = gas_status(gases, oil_type)
+    result = diagnose(gases, status, model)
+
+    st.markdown("**Per-gas assessment (IEEE C57.104-2019)**")
+    table = pd.DataFrame({
+        "Gas": [f"{g} ({FORMULA[g]})" for g in GAS_COLUMNS],
+        "Value (ppm)": [gases[g] for g in GAS_COLUMNS],
+        "90th pct limit": [LIMITS[oil_type]["p90"][g] for g in GAS_COLUMNS],
+        "95th pct limit": [LIMITS[oil_type]["p95"][g] for g in GAS_COLUMNS],
+        "Status": [status[g] for g in GAS_COLUMNS],
+    })
+    st.dataframe(table, hide_index=True, width="stretch")
+    st.caption(f"Oil type: {oil_type}. Limits are statistical (90th / 95th percentile, unknown age). "
+               "'Elevated' means a higher probability of a problem, not a confirmed fault.")
+
+    app_result = result["App Result"]
+    if app_result == "No fault indication":
+        st.success("✅ No fault indication: all gases are within the 90th percentile limits.")
+    elif app_result == "Possible paper insulation degradation":
+        st.warning("🟠 Possible paper insulation degradation: only CO/CO₂ are elevated. "
+                   "The ML model is not used because it does not see CO/CO₂.")
+    elif app_result == "Possible partial discharge (H2 elevated)":
+        st.warning("🟠 Possible partial discharge: H₂ is elevated while all hydrocarbons are normal. "
+                   "The ML model is not used because it gives H₂ little weight and was trained on only one PD case.")
+    else:
+        st.error(f"🔴 Possible **{result['ML Type']}** fault "
+                 f"(model confidence {result['Confidence']:.0%})")
+        st.caption("Confidence = agreement between the trees of the Random Forest, not the real probability "
+                   "that the fault exists. The model was trained on Duval Triangle labels (85% thermal), "
+                   "so it reproduces Duval-style diagnosis and tends to prefer 'Thermal'.")
+
+    elevated = [f"{g} ({FORMULA[g]})" for g in GAS_COLUMNS if status[g] != "Normal"]
+    if elevated:
+        st.write("**Elevated gases:** " + ", ".join(elevated))
+
+    # Engineer guide: what to do next
+    key = result["ML Type"] if app_result == "ML diagnosis" else app_result
+    st.markdown("**🧭 What to do next (engineer guide)**")
+    for step in GUIDE[key]:
+        st.markdown(f"- {step}")
+    st.caption(GUIDE_SOURCES + " The guide supports the engineer; it does not replace site procedures, "
+               "the manufacturer's instructions or engineering judgement.")
+
+
+def equipment_page(equipment_id, model):
+    info = query("SELECT * FROM equipment WHERE equipment_id = ?", (equipment_id,))
+    if info.empty:
+        st.error(f"Equipment '{equipment_id}' not found.")
+        return
+
+    row = info.iloc[0]
+    st.header(f"🔌 {row['equipment_id']}")
+    st.caption("⚠️ Fictional demo data, not real airport equipment.")
+    c1, c2 = st.columns(2)
+    c1.markdown(f"**Type:** {row['equipment_type']}  \n**Manufacturer:** {row['manufacturer']}")
+    c2.markdown(f"**Manufacture year:** {row['manufacture_year']}  \n**Location:** {row['location']}  \n"
+                f"**Phases:** {row['phases']}")
+    dept = department_of(equipment_id)
+    vendor, contact = VENDORS.get(equipment_id, ("Not in directory", "-"))
+    st.markdown(f"**Department:** {dept} · **Responsible:** {ENGINEERS.get(dept, '-')}  \n"
+                f"**Maintenance vendor:** {vendor}, {contact}")
+
+    st.subheader("Test history")
+    tests = query("SELECT test_date AS Date, test_type AS Test, result AS Result, notes AS \"Recommended action\" "
+                  "FROM test_results WHERE equipment_id = ? ORDER BY test_date DESC", (equipment_id,))
+    if tests.empty:
+        st.write("No tests recorded.")
+    else:
+        # An open problem = a Fail with no later Pass of the same base test
+        open_fails = []
+        for _, t in tests[tests["Result"] == "Fail"].iterrows():
+            base = t["Test"].split(",")[0].split(" (")[0]
+            later_pass = tests[(tests["Date"] > t["Date"]) & (tests["Result"] == "Pass") &
+                               (tests["Test"].str.startswith(base))]
+            if later_pass.empty:
+                open_fails.append(t)
+        if open_fails:
+            for t in open_fails:
+                st.error(f"⚠️ Open problem: {t['Test']} failed on {t['Date']}. {t['Recommended action']}")
+        elif (tests["Result"] == "Fail").any():
+            st.info("ℹ️ A previous test failed but passed on retest after maintenance.")
+        else:
+            st.success("✅ All recorded tests passed.")
+        st.dataframe(tests, hide_index=True, width="stretch")
+
+    dga = query("SELECT * FROM dga_samples WHERE equipment_id = ? ORDER BY sample_date DESC",
+                (equipment_id,))
+    if not dga.empty:
+        latest = dga.iloc[0]
+        st.subheader(f"Latest DGA sample ({latest['sample_date']})")
+        gases = {g: float(latest[g]) for g in GAS_COLUMNS}
+        oil_type, ratio = oil_type_from_ratio(latest["Oxygen"], latest["Nitrogen"])
+        st.caption(f"O₂/N₂ = {ratio:.2f} → {oil_type}")
+        show_diagnosis(gases, oil_type, model)
+
+
+def manual_page(model):
+    st.subheader("Manual DGA input")
+    c1, c2 = st.columns(2)
+    oxygen = c1.number_input("Oxygen O₂ (ppm)", min_value=0.0, value=0.0, step=100.0)
+    nitrogen = c2.number_input("Nitrogen N₂ (ppm)", min_value=0.0, value=0.0, step=1000.0)
+
+    if nitrogen > 0:
+        oil_type, ratio = oil_type_from_ratio(oxygen, nitrogen)
+        st.info(f"O₂/N₂ = {ratio:.2f} → **{oil_type}** (threshold 0.2)")
+    else:
+        oil_type = st.radio("N₂ not entered. Choose the type:", ["Sealed", "Free-breathing"], horizontal=True)
+
+    gases = {}
+    cols = st.columns(2)
+    for i, gas in enumerate(GAS_COLUMNS):
+        gases[gas] = cols[i % 2].number_input(f"{gas} {FORMULA[gas]} (ppm)", min_value=0.0, value=0.0, step=1.0)
+
+    if st.button("Diagnose", type="primary", width="stretch"):
+        show_diagnosis(gases, oil_type, model)
+
+
+def main():
+    st.set_page_config(page_title="Ghost Engineer AI", page_icon="⚡", layout="centered")
+    st.title("⚡ Ghost Engineer AI")
+    st.caption("Substation maintenance assistant: transformer fault diagnosis from Dissolved Gas Analysis (DGA), "
+               "test records and an alert agent. "
+               "Research prototype for a bootcamp capstone. Not a replacement for engineering judgement.")
+
+    build_database()
+    model = load_model()
+
+    # QR code link: ?id=TR-01 opens that equipment page directly
+    equipment_id = st.query_params.get("id")
+
+    if equipment_id:
+        equipment_page(equipment_id, model)
+        st.divider()
+        st.link_button("⬅ All equipment / manual input", "?")
+    else:
+        ids = query("SELECT equipment_id FROM equipment")["equipment_id"].tolist()
+        choice = st.selectbox("Open a page (demo)", ["🤖 Agent: scan the station", "🗺️ Substation map",
+                                                     "Manual DGA input"] + ids)
+        if choice == "🤖 Agent: scan the station":
+            agent_page(model)
+        elif choice == "🗺️ Substation map":
+            map_page(model)
+        elif choice == "Manual DGA input":
+            manual_page(model)
+        else:
+            equipment_page(choice, model)
+
+    with st.expander("About this prototype"):
+        st.markdown(
+            "- Data: public DGA dataset, Instituto Tecnológico de Costa Rica (Mendeley, CC BY 4.0).\n"
+            "- Model: Random Forest on 5 gases (H₂, CH₄, C₂H₆, C₂H₄, C₂H₂), grouped CV macro-F1 ≈ 0.96.\n"
+            "- Labels come from the Duval Triangle, not from confirmed inspections.\n"
+            "- Equipment and test records are fictional demo data.\n"
+            "- The system diagnoses the fault type; it does not predict future failures.")
+
+
+if __name__ == "__main__":
+    main()
