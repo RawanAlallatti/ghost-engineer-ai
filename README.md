@@ -1,6 +1,6 @@
 # ⚡ Ghost Engineer AI
 
-**A substation maintenance assistant: AI-assisted transformer fault diagnosis from Dissolved Gas Analysis (DGA), an alert agent that chooses its action with Q-learning and sends the right department a prioritised message, a substation map with shutdown planning, maintenance priorities, field test entry and work orders that collect confirmed findings.**
+**A substation maintenance assistant: AI-assisted transformer fault diagnosis from Dissolved Gas Analysis (DGA), an alert system whose action is chosen by a Q-learning agent and that sends the right department a prioritised message, a substation map with shutdown planning, maintenance priorities, field test entry and work orders that collect confirmed findings.**
 
 Capstone project, CODED AI & Data Science bootcamp (graduation 10 December 2026).
 
@@ -78,7 +78,7 @@ The IEEE layer works as a **gate**: the ML model has no "healthy" class and woul
 
 | Page | What it does |
 |---|---|
-| 🤖 **Agent** | Scans every item, diagnoses, picks the action with the Q-table, sets the alarm level, routes to the right department, sends Telegram alerts and opens work orders |
+| 🔔 **Alert system** | Scans every item, diagnoses, picks the action with the Q-table, sets the alarm level, routes to the right department, sends Telegram alerts and opens work orders |
 | 🧠 **Q-learning policy** | The learned policy, a check against the exact optimum and a comparison with simple strategies |
 | 🗺️ **Substation map** | 11 kV ring network coloured by alarm level; "what if we take this item out?" shows which loads stay supplied, move to the generator or UPS, or lose supply (N-1 check) |
 | 📋 **Planned shutdown** | Checks one week's notice and working hours, lists who must be notified, writes the formal letter (Arabic + English) and sends the notice |
@@ -99,7 +99,7 @@ The public dataset has no confirmed faults: its labels come from the Duval Trian
 
 ## Q-learning maintenance decision
 
-After the diagnosis, the agent must decide **what to do**. This decision is learned with tabular **Q-learning** (`q_agent.py`).
+After the diagnosis, a reinforcement-learning agent must decide **what to do**. This decision is learned with tabular **Q-learning** (`q_agent.py`).
 
 | | |
 |---|---|
@@ -117,12 +117,12 @@ After the diagnosis, the agent must decide **what to do**. This decision is lear
 
 ⚠️ **The environment is simulated.** Failure and worsening probabilities and all costs are assumptions written at the top of `q_agent.py`, because no failure history is available. With real work-order history (the technicians' confirmed findings) they can be calibrated and the agent retrained.
 
-## The alert agent
+## The alert system
 
-A maintenance monitoring agent that turns the app from a tool that waits to be asked into an assistant that notices problems and routes them.
+An automated alert system that turns the app from a tool that waits to be asked into an assistant that notices problems and routes them.
 
 ```
-Run agent
+Run alert scan
    │
    ▼
 Scan every item: open test failures + latest DGA result
@@ -146,8 +146,8 @@ problem, next steps, responsible engineer, maintenance vendor contact, tools to 
 ```
 
 - **Different sounds per level:** Critical alerts come from a separate bot set to an industrial alarm tone, Warning alerts use a normal tone, Info alerts are silent. The laptop also plays the alarm when a Critical item is found.
-- The sending part is one function, so Telegram can be replaced by WhatsApp or a phone call without changing the agent.
-- The agent reads the **recorded test results and DGA samples in the database**, not live sensors (no SCADA connection).
+- The sending part is one function, so Telegram can be replaced by WhatsApp or a phone call without changing the rest of the system.
+- The alert system reads the **recorded test results and DGA samples in the database**, not live sensors (no SCADA connection).
 
 ## How to run
 
@@ -202,7 +202,7 @@ SCADA shows what is happening now (voltages, currents, breaker states, trips). G
 
 | File | Content |
 |---|---|
-| `app_capstone.py` | Streamlit app (decision rules, SQLite demo database, engineer guide, alert agent) |
+| `app_capstone.py` | Streamlit app (decision rules, SQLite demo database, engineer guide, alert system) |
 | `q_agent.py` | Q-learning maintenance decision: simulated environment, training, value-iteration check |
 | `q_table.npy` | The trained Q-table (32 states × 4 actions) |
 | `q_policy.csv` | The learned policy in a readable table |

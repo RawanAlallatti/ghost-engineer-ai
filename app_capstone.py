@@ -291,7 +291,7 @@ def diagnose(gases, status, model):
 
 
 # ---------------------------------------------------------------
-# Agent: scan the station, decide the alarm level, route, send
+# Alert system: scan the station, decide the alarm level, route, send
 # ---------------------------------------------------------------
 def department_of(equipment_id):
     return DEPARTMENTS.get(equipment_id.split("-")[0], "Unknown")
@@ -443,12 +443,12 @@ def send_alert(text, level):
 
 
 def agent_page(model):
-    st.subheader("🤖 Maintenance monitoring agent")
+    st.subheader("🔔 Maintenance alert system")
     st.caption("Reads the recorded test results and DGA samples in the database (not live sensors), "
-               "decides the alarm level, finds the responsible department and sends a short alert. "
-               "")
+               "asks the Q-learning agent for the action, decides the alarm level, finds the responsible department "
+               "and sends a short alert.")
     send = st.checkbox("Send Telegram alerts", value=True)
-    if not st.button("Run agent", type="primary", width="stretch"):
+    if not st.button("Run alert scan", type="primary", width="stretch"):
         return
 
     findings = scan_station(model)
@@ -580,7 +580,7 @@ def outage_impact(out):
 
 
 def network_dot(out, levels):
-    """Graphviz drawing of the network, coloured by the agent's alarm level."""
+    """Graphviz drawing of the network, coloured by the alert system's alarm level."""
     color = {"critical": "#e8251a", "warning": "#f28c28", "info": "#3b82f6", None: "#2e9e5b"}
     normal = reachable(SOURCES, out)
     with_gen = reachable(SOURCES + STANDBY, out)
@@ -811,12 +811,12 @@ def create_work_orders(findings):
 
 def work_orders_page():
     st.subheader("🔁 Work orders")
-    st.caption("Created by the agent for every critical or warning item. Closed only after a passed retest, "
+    st.caption("Created by the alert system for every critical or warning item. Closed only after a passed retest, "
                "with the technician's actual finding: over time these findings become the confirmed-fault "
                "data that the public dataset lacks.")
     wos = query("SELECT * FROM work_orders ORDER BY wo_id")
     if wos.empty:
-        st.info("No work orders yet. Run the agent first (🤖 Agent page).")
+        st.info("No work orders yet. Run the alert scan first (🔔 Alert system page).")
         return
 
     view = wos.copy()
@@ -1028,7 +1028,7 @@ def field_checklist(equipment_id):
             execute("INSERT INTO test_results (equipment_id, test_date, test_type, result, notes) VALUES (?, ?, ?, ?, ?)",
                     (equipment_id, date.today().isoformat(), f"{test}, field entry", "Pass" if ok else "Fail", note))
             (st.success if ok else st.error)(f"Saved: {'PASS ✅' if ok else 'FAIL ❌'} ({value:g} {d['unit']}). "
-                                             "The agent will use it on its next run.")
+                                             "The alert system will use it on its next scan.")
         if not all(done):
             st.caption("Tick every safety and test step to enable Save.")
 
@@ -1126,7 +1126,7 @@ def q_policy_report():
 
 def q_policy_page():
     st.subheader("🧠 Q-learning maintenance policy")
-    st.caption("After the diagnosis, the agent chooses what to do with a Q-table learned by trial and error in a "
+    st.caption("After the diagnosis, the Q-learning agent chooses what to do with a Q-table learned by trial and error in a "
                "simulated environment. State = fault type × severity (1–4, from the IEEE C57.104 screening) × "
                "criticality. Actions = monitor / schedule maintenance / urgent inspection / take offline. "
                "Reward = minus the cost, with a heavy penalty for a missed fault that leads to failure and a light "
@@ -1157,7 +1157,7 @@ def main():
     st.set_page_config(page_title="Ghost Engineer AI", page_icon="⚡", layout="centered")
     st.title("⚡ Ghost Engineer AI")
     st.caption("Substation maintenance assistant: transformer fault diagnosis from Dissolved Gas Analysis (DGA), "
-               "test records and an alert agent that chooses its action with Q-learning. "
+               "test records and an alert system whose action is chosen by a Q-learning agent. "
                "Research prototype for a bootcamp capstone. Not a replacement for engineering judgement.")
 
     init_database()
@@ -1172,11 +1172,11 @@ def main():
         st.link_button("⬅ All equipment / manual input", "?")
     else:
         ids = query("SELECT equipment_id FROM equipment")["equipment_id"].tolist()
-        choice = st.selectbox("Open a page", ["🤖 Agent: scan the station", "🗺️ Substation map",
+        choice = st.selectbox("Open a page", ["🔔 Alert system: scan the station", "🗺️ Substation map",
                                                      "📊 Maintenance priority", "🧠 Q-learning policy",
                                                      "🔁 Work orders",
                                                      "Manual DGA input"] + ids)
-        if choice == "🤖 Agent: scan the station":
+        if choice == "🔔 Alert system: scan the station":
             agent_page(model)
         elif choice == "🗺️ Substation map":
             map_page(model)
