@@ -8,10 +8,15 @@ All equipment and test records below are FICTIONAL DEMO DATA.
 import sqlite3
 from datetime import date, datetime, time, timedelta
 
+import os
+
 import joblib
+import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+
+import q_agent as qa
 
 # ---------------------------------------------------------------
 # 1) Settings (copied from the capstone notebook)
@@ -303,11 +308,48 @@ def open_and_resolved_fails(tests):
     return open_f, resolved
 
 
+# ---------------------------------------------------------------
+# Q-learning decision (see q_agent.py)
+# ---------------------------------------------------------------
+FAULT_TYPE_INDEX = {"Possible paper insulation degradation": 0, "Possible partial discharge (H2 elevated)": 1,
+                    "Thermal": 2, "Electrical": 3}
+
+
+@st.cache_resource
+def load_q_table():
+    """Load the trained Q-table (q_table.npy). If it is missing, train it once so the app never breaks."""
+    try:
+        return qa.load("q_table.npy")
+    except Exception:
+        Q, _ = qa.train()
+        return Q
+
+
+def is_high_criticality(equipment_id):
+    """High criticality = taking this item out cuts loads or puts the critical loads on battery (substation map)."""
+    if equipment_id not in {n for a, b, _ in LINKS for n in (a, b)}:
+        return False
+    rows, _, lost = outage_impact(equipment_id)
+    return bool(lost) or any("battery only" in r["State"] for r in rows)
+
+
+def q_decision(result, status, high_criticality):
+    """After the diagnosis: fault type + severity + criticality -> the Q-table's action (or None if no fault)."""
+    key = result["ML Type"] if result["App Result"] == "ML diagnosis" else result["App Result"]
+    if key not in FAULT_TYPE_INDEX:
+        return None
+    fault, severity, crit = FAULT_TYPE_INDEX[key], qa.severity_level(status), int(high_criticality)
+    action = qa.decide(load_q_table(), fault, severity, crit)
+    return {"fault": qa.FAULT_TYPES[fault], "severity": severity, "criticality": qa.CRITICALITIES[crit],
+            "action": qa.ACTIONS[action], "action_ar": qa.ACTIONS_AR[action]}
+
+
 def scan_station(model):
     """Look at every equipment and return one finding per equipment that needs attention."""
     findings = []
     for eq_id in query("SELECT equipment_id FROM equipment")["equipment_id"]:
         problems, tools, levels = [], [], []
+        decision = None
 
         # a) test results
         tests = query("SELECT test_date AS Date, test_type AS Test, result AS Result, notes AS Notes "
@@ -340,6 +382,12 @@ def scan_station(model):
                 elevated = ", ".join(FORMULA[g] for g in GAS_COLUMNS if status[g] != "Normal")
                 problems.append(f"DGA {d['sample_date']}: {text}. Elevated: {elevated}.")
                 tools += TOOLS.get(key, [])
+                decision = q_decision(result, status, is_high_criticality(eq_id))
+                if decision:
+                    problems.append(f"🧠 Q-learning decision: {decision['action']} (fault: {decision['fault']}, "
+                                    f"severity {decision['severity']}, {decision['criticality'].lower()} criticality).")
+                    if decision["action"] == "Take offline":
+                        levels.append("critical")          # the learned policy can raise the alarm level
 
         if problems:
             level = min(levels, key=lambda lv: LEVEL_ORDER[lv])
@@ -348,7 +396,7 @@ def scan_station(model):
             findings.append({
                 "equipment_id": eq_id, "level": level, "department": dept,
                 "engineer": ENGINEERS.get(dept, "-"), "vendor": vendor, "contact": contact,
-                "problems": problems,
+                "problems": problems, "decision": decision,
                 "tools": list(dict.fromkeys(tools)) + (ALWAYS_BRING if level != "info" else []),
             })
     return sorted(findings, key=lambda f: LEVEL_ORDER[f["level"]])
@@ -360,14 +408,23 @@ def alert_text(f):
     return (f"{LEVEL_LABEL[f['level']]} | {f['equipment_id']}\n"
             f"{LEVEL_AR[f['level']]} | {f['equipment_id']}\n"
             f"Dept / القسم: {f['department']}\n"
-            f"Open Ghost Engineer for details / افتح التطبيق للتفاصيل:\n{link}")
+            + (f"Action / الإجراء: {f['decision']['action']} / {f['decision']['action_ar']}\n" if f.get("decision") else "")
+            + f"Open Ghost Engineer for details / افتح التطبيق للتفاصيل:\n{link}")
 
 
 def get_secret(name):
+    """Secrets are never written in the code. Order: Streamlit Secrets (cloud) -> environment variable
+    (a local .env file is loaded if python-dotenv is installed; .env is listed in .gitignore)."""
     try:
         return st.secrets[name]
     except Exception:
-        return None
+        pass
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+    return os.environ.get(name)
 
 
 def send_alert(text, level):
@@ -412,6 +469,7 @@ def agent_page(model):
         st.info(f"🔁 {new_wo} new work order(s) created (see the Work orders page).")
 
     summary = pd.DataFrame([{"Level": LEVEL_LABEL[f["level"]], "Equipment": f["equipment_id"],
+                             "Q-learning action": f["decision"]["action"] if f.get("decision") else "-",
                              "Department": f["department"], "Engineer": f["engineer"]} for f in findings])
     st.dataframe(summary, hide_index=True, width="stretch")
 
@@ -857,7 +915,7 @@ def show_explanation(model, gases):
                    "negative = against. Local explanation for this sample only (decision-path contributions).")
 
 
-def show_diagnosis(gases, oil_type, model):
+def show_diagnosis(gases, oil_type, model, high_criticality=None):
     """Per-gas table + result box."""
     status = gas_status(gases, oil_type)
     result = diagnose(gases, status, model)
@@ -897,6 +955,14 @@ def show_diagnosis(gases, oil_type, model):
 
     # Engineer guide: what to do next
     key = result["ML Type"] if app_result == "ML diagnosis" else app_result
+    if high_criticality is not None:
+        decision = q_decision(result, status, high_criticality)
+        if decision:
+            st.info(f"🧠 **Q-learning decision: {decision['action']}** ({decision['action_ar']}) · fault: "
+                    f"{decision['fault']} · severity {decision['severity']} of 4 · {decision['criticality'].lower()} "
+                    "criticality. Learned in a simulated environment (see the 🧠 Q-learning policy page).")
+        else:
+            st.info("🧠 Q-learning decision: Monitor (routine). No fault indication.")
     st.markdown("**🧭 What to do next (engineer guide)**")
     for step in GUIDE[key]:
         st.markdown(f"- {step}")
@@ -1016,7 +1082,7 @@ def equipment_page(equipment_id, model):
         gases = {g: float(latest[g]) for g in GAS_COLUMNS}
         oil_type, ratio = oil_type_from_ratio(latest["Oxygen"], latest["Nitrogen"])
         st.caption(f"O₂/N₂ = {ratio:.2f} → {oil_type}")
-        show_diagnosis(gases, oil_type, model)
+        show_diagnosis(gases, oil_type, model, high_criticality=is_high_criticality(equipment_id))
 
 
 def manual_page(model):
@@ -1036,15 +1102,62 @@ def manual_page(model):
     for i, gas in enumerate(GAS_COLUMNS):
         gases[gas] = cols[i % 2].number_input(f"{gas} {FORMULA[gas]} (ppm)", min_value=0.0, value=0.0, step=1.0)
 
+    crit = st.radio("Equipment criticality", ["Low", "High (its outage cuts loads)"], horizontal=True)
     if st.button("Diagnose", type="primary", width="stretch"):
-        show_diagnosis(gases, oil_type, model)
+        show_diagnosis(gases, oil_type, model, high_criticality=crit.startswith("High"))
+
+
+@st.cache_resource
+def q_policy_report():
+    """Learned policy vs the exact optimum and simple strategies, in the same simulation."""
+    Q = load_q_table()
+    best = qa.exact_optimum()
+    same = int(sum(np.argmax(Q[s]) == np.argmax(best[s]) for s in range(qa.N_STATES)))
+    strategies = {
+        "Always monitor": lambda st_: 0,
+        "Always take offline": lambda st_: 3,
+        "Simple rule: action = severity level": lambda st_: st_[1] - 1,
+        "🧠 Q-learning (learned)": lambda st_: qa.decide(Q, *st_),
+        "Exact optimum (check only)": lambda st_: int(np.argmax(best[qa.state_index(*st_)])),
+    }
+    costs = {name: round(qa.average_cost(fn), 2) for name, fn in strategies.items()}
+    return Q, same, costs
+
+
+def q_policy_page():
+    st.subheader("🧠 Q-learning maintenance policy")
+    st.caption("After the diagnosis, the agent chooses what to do with a Q-table learned by trial and error in a "
+               "simulated environment. State = fault type × severity (1–4, from the IEEE C57.104 screening) × "
+               "criticality. Actions = monitor / schedule maintenance / urgent inspection / take offline. "
+               "Reward = minus the cost, with a heavy penalty for a missed fault that leads to failure and a light "
+               "penalty for an unnecessary outage. Code: q_agent.py.")
+    Q, same, costs = q_policy_report()
+    st.markdown("**Learned policy** (best action in each state)")
+    st.dataframe(pd.DataFrame(qa.policy_table(Q), columns=["Fault type", "Severity", "Low criticality",
+                                                           "High criticality"]), hide_index=True, width="stretch")
+    st.markdown("**Does it work? Average cost per episode in the same simulation** (lower is better)")
+    st.dataframe(pd.DataFrame({"Strategy": list(costs), "Average cost": list(costs.values())}),
+                 hide_index=True, width="stretch")
+    st.caption(f"Q-learning chooses the same action as the exact optimum (value iteration) in {same} of "
+               f"{qa.N_STATES} states; where it differs, the two best actions are near-ties.")
+    with st.expander("Severity levels and assumptions"):
+        st.markdown(
+            "**Severity (our scale, derived from the IEEE C57.104 screening):** 1 = one gas Elevated · "
+            "2 = two or more Elevated · 3 = any gas High · 4 = acetylene High or three or more gases High.\n\n"
+            "**Simulated environment (assumed numbers, no failure history available):** "
+            f"failure chance per month by severity {qa.P_FAIL} × fault-type risk {qa.TYPE_RISK} "
+            "(paper, partial discharge, thermal, electrical); untreated faults get worse "
+            f"({qa.P_WORSEN} × risk per month); when monitoring, low-severity readings can clear on resampling "
+            f"{qa.P_CLEAR}. Action costs {qa.ACTION_COST}; missed fault −{qa.MISSED_FAULT_PENALTY:g} "
+            f"(×{qa.HIGH_CRITICALITY_FACTOR:g} high criticality); unnecessary outage −{qa.UNNECESSARY_OUTAGE_PENALTY:g}.\n\n"
+            "With real work-order history (technicians' confirmed findings) these numbers can be calibrated.")
 
 
 def main():
     st.set_page_config(page_title="Ghost Engineer AI", page_icon="⚡", layout="centered")
     st.title("⚡ Ghost Engineer AI")
     st.caption("Substation maintenance assistant: transformer fault diagnosis from Dissolved Gas Analysis (DGA), "
-               "test records and an alert agent. "
+               "test records and an alert agent that chooses its action with Q-learning. "
                "Research prototype for a bootcamp capstone. Not a replacement for engineering judgement.")
 
     init_database()
@@ -1060,7 +1173,8 @@ def main():
     else:
         ids = query("SELECT equipment_id FROM equipment")["equipment_id"].tolist()
         choice = st.selectbox("Open a page", ["🤖 Agent: scan the station", "🗺️ Substation map",
-                                                     "📊 Maintenance priority", "🔁 Work orders",
+                                                     "📊 Maintenance priority", "🧠 Q-learning policy",
+                                                     "🔁 Work orders",
                                                      "Manual DGA input"] + ids)
         if choice == "🤖 Agent: scan the station":
             agent_page(model)
@@ -1068,6 +1182,8 @@ def main():
             map_page(model)
         elif choice == "📊 Maintenance priority":
             priority_page(model)
+        elif choice == "🧠 Q-learning policy":
+            q_policy_page()
         elif choice == "🔁 Work orders":
             work_orders_page()
         elif choice == "Manual DGA input":

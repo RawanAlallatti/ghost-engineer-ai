@@ -1,0 +1,9 @@
+# Secrets: never commit tokens
+.env
+.streamlit/secrets.toml
+
+# Local files created when the app runs
+ghost_demo.db
+__pycache__/
+*.pyc
+.ipynb_checkpoints/

@@ -1,6 +1,6 @@
 # ⚡ Ghost Engineer AI
 
-**A substation maintenance assistant: AI-assisted transformer fault diagnosis from Dissolved Gas Analysis (DGA), equipment pages with test history, and an alert agent that sends the right department a prioritised message.**
+**A substation maintenance assistant: AI-assisted transformer fault diagnosis from Dissolved Gas Analysis (DGA), an alert agent that chooses its action with Q-learning and sends the right department a prioritised message, a substation map with shutdown planning, maintenance priorities, field test entry and work orders that collect confirmed findings.**
 
 Capstone project, CODED AI & Data Science bootcamp (graduation 10 December 2026).
 
@@ -76,9 +76,46 @@ The IEEE layer works as a **gate**: the ML model has no "healthy" class and woul
 
 ## The app
 
-- **Manual DGA input:** enter gas values and get the per-gas table, the result and the engineer guide.
-- **Equipment pages:** 9 demo items (5 distribution transformers 11/0.433 kV, an 11 kV switchgear, a 433 V LV panel, a UPS, a diesel generator) with test history (Megger, TTR, trip test, battery and load tests), open problems, recommended actions, the responsible department and the maintenance vendor. Each page has a **QR code** link (`?id=TR-01`).
-- Built with Streamlit, SQLite, scikit-learn and the Telegram Bot API.
+| Page | What it does |
+|---|---|
+| 🤖 **Agent** | Scans every item, diagnoses, picks the action with the Q-table, sets the alarm level, routes to the right department, sends Telegram alerts and opens work orders |
+| 🧠 **Q-learning policy** | The learned policy, a check against the exact optimum and a comparison with simple strategies |
+| 🗺️ **Substation map** | 11 kV ring network coloured by alarm level; "what if we take this item out?" shows which loads stay supplied, move to the generator or UPS, or lose supply (N-1 check) |
+| 📋 **Planned shutdown** | Checks one week's notice and working hours, lists who must be notified, writes the formal letter (Arabic + English) and sends the notice |
+| 📊 **Maintenance priority** | Transparent risk score (condition + what the item feeds + age + time since last test) → where to go first |
+| 🔁 **Work orders** | Open → In progress → Closed, escalation, and the technician's actual finding |
+| 🔌 **Equipment pages** (QR) | Details, department, vendor, test history, 🧰 field test entry with safety steps, latest DGA with diagnosis, engineer guide and 🔍 "why did the model say this?" |
+| **Manual DGA input** | Enter gas values and get the full assessment |
+
+Built with Streamlit, SQLite, scikit-learn, Graphviz and the Telegram Bot API.
+
+## Explainable AI
+
+For every ML diagnosis the app shows how much each gas pushed this sample towards the answer (decision-path contributions of the Random Forest: the starting value plus the contributions equals the model's probability).
+
+## Closing the loop
+
+The public dataset has no confirmed faults: its labels come from the Duval Triangle. When a technician closes a work order, the app records what was actually found next to what the model or the rules said. Over time this builds the confirmed-fault data needed to retrain and validate the model.
+
+## Q-learning maintenance decision
+
+After the diagnosis, the agent must decide **what to do**. This decision is learned with tabular **Q-learning** (`q_agent.py`).
+
+| | |
+|---|---|
+| **State** | fault type (paper degradation, partial discharge, thermal, electrical) × severity 1–4 × criticality (low / high) = 32 states |
+| **Actions** | monitor · schedule maintenance · urgent inspection · take offline |
+| **Reward** | minus the cost of the action; **heavy penalty (−100, ×2 for high criticality)** when a fault is missed and the transformer fails; **light penalty (−5)** for an unnecessary outage (taken offline at severity 1–2) |
+| **Learning** | 400,000 simulated episodes (one month per step, up to 12 months); after each step `Q[s,a] ← Q[s,a] + α·(r + γ·max Q[s′] − Q[s,a])` |
+| **Output** | `q_table.npy` (the Q-table) and `q_policy.csv` (the learned policy, readable) |
+
+**Severity levels** (our scale, derived from the IEEE C57.104 screening in the app): 1 = one gas Elevated · 2 = two or more Elevated · 3 = any gas High · 4 = acetylene High or three or more gases High. **Criticality** comes from the substation map: high if taking the item out cuts loads or puts the critical loads on battery.
+
+**Learned policy (summary):** severity 1 → mostly monitor (resample) · severity 2 → schedule maintenance (urgent inspection for high-criticality thermal/electrical faults) · severity 3 → urgent inspection, or take offline for thermal/electrical · severity 4 → take offline.
+
+**Check:** the learned policy matches the exact optimum (value iteration on the same model) in 27 of 32 states; where it differs, the two best actions are near-ties. Average cost per episode in the simulation: Q-learning 8.4 · always monitor 71.5 · always take offline 15.0 · simple rule "action = severity" 8.7.
+
+⚠️ **The environment is simulated.** Failure and worsening probabilities and all costs are assumptions written at the top of `q_agent.py`, because no failure history is available. With real work-order history (the technicians' confirmed findings) they can be calibrated and the agent retrained.
 
 ## The alert agent
 
@@ -91,7 +128,11 @@ Run agent
 Scan every item: open test failures + latest DGA result
    │
    ▼
-Alarm level (rules from the sourced engineer guide)
+Q-learning decision (q_agent.py): fault type + severity 1–4 + criticality
+   → monitor / schedule maintenance / urgent inspection / take offline
+   │
+   ▼
+Alarm level (rules from the sourced engineer guide; "take offline" → Critical)
    🔴 Critical  e.g. acetylene High (active arcing), or a failed test marked "do not energize"
    🟠 Warning   other elevated gases or failed tests
    🔵 Info      failures already resolved by a retest
@@ -100,7 +141,7 @@ Alarm level (rules from the sourced engineer guide)
 Route by equipment type → department (Transformers/HV, Low Voltage, UPS, Generators, HVAC, SCADA)
    │
    ▼
-Short Telegram alert (Arabic + English) + full details in the app:
+Short Telegram alert with the action (Arabic + English) + full details in the app:
 problem, next steps, responsible engineer, maintenance vendor contact, tools to bring
 ```
 
@@ -108,18 +149,39 @@ problem, next steps, responsible engineer, maintenance vendor contact, tools to 
 - The sending part is one function, so Telegram can be replaced by WhatsApp or a phone call without changing the agent.
 - The agent reads the **recorded test results and DGA samples in the database**, not live sensors (no SCADA connection).
 
+## How to run
+
+**Online:** open the live app (link at the top). Telegram alerts work only where the secrets are set.
+
+**On your computer** (Python 3.12 recommended, because the model was saved with scikit-learn 1.6.1):
+```bash
+git clone https://github.com/RawanAlallatti/ghost-engineer-ai.git
+cd ghost-engineer-ai
+pip install -r requirements.txt
+cp .env.example .env        # then fill in your own Telegram values (optional)
+streamlit run app_capstone.py
+```
+The app opens at http://localhost:8501. Without Telegram values everything works; alerts are only shown on screen.
+
+**Retrain the Q-learning agent** (rewrites `q_table.npy` and `q_policy.csv`):
+```bash
+python q_agent.py
+```
+
+**Secrets:** no token is written in the code. The app reads `TELEGRAM_TOKEN`, `TELEGRAM_TOKEN_CRITICAL` and `TELEGRAM_CHAT_ID` from Streamlit Secrets (online) or from environment variables / a local `.env` file. `.env` is listed in `.gitignore`, so it is never uploaded.
+
 ## Ghost Engineer and SCADA
 
 SCADA shows what is happening now (voltages, currents, breaker states, trips). Ghost Engineer covers what SCADA does not see: offline test and laboratory results (DGA, Megger, TTR), slow problems developing inside equipment, what they mean, what to do next and who should go. It complements SCADA; it does not replace it.
 
 ## Privacy and security
 
-- **People:** demo names only; all demo alerts go to the author's own phone. In real use, alerts go to a department channel instead of personal numbers, and technicians' findings are used to improve the system, not to evaluate people.
+- **People:** fictional names only; all demo alerts go to the author's own phone. In real use, alerts go to a department channel instead of personal numbers, and technicians' findings are used to improve the system, not to evaluate people.
 - **Facility:** all equipment, locations and companies in the app are fictional. In real use, the app runs on the internal network with login and role-based access, because substation data is critical-infrastructure information.
 - **Messages:** alerts contain only the level, equipment ID, department and a link; details stay inside the app.
 - Bot tokens are kept in Streamlit Secrets, never in this repository.
 
-⚠️ **All equipment, people, companies and test records in the app are fictional demo data.** No real facility data is used.
+⚠️ **All equipment, people, companies, contracts and contacts in the app are fictional.** No real facility data is used.
 
 ## Limitations
 
@@ -134,7 +196,6 @@ SCADA shows what is happening now (voltages, currents, breaker states, trips). G
 - Fault and gas-trend forecasting with time-stamped DGA data.
 - External test on DGA data from other utilities.
 - Review of the engineer guide by senior maintenance engineers.
-- Technicians record the actual finding when closing a job, building the confirmed-fault data the public dataset lacks.
 - WhatsApp or phone-call alerts; searching for unknown maintenance vendors.
 
 ## Files
@@ -142,9 +203,14 @@ SCADA shows what is happening now (voltages, currents, breaker states, trips). G
 | File | Content |
 |---|---|
 | `app_capstone.py` | Streamlit app (decision rules, SQLite demo database, engineer guide, alert agent) |
+| `q_agent.py` | Q-learning maintenance decision: simulated environment, training, value-iteration check |
+| `q_table.npy` | The trained Q-table (32 states × 4 actions) |
+| `q_policy.csv` | The learned policy in a readable table |
 | `ghost_rf.joblib` | Final Random Forest model (scikit-learn 1.6.1) |
-| `ghost_critical_alarm.mp3` | Alarm sound for Critical alerts (made for this project) |
+| `ghost_critical_alarm_1.mp3` | Alarm sound for Critical alerts (made for this project) |
 | `requirements.txt` | Python packages |
+| `.env.example` | Names of the secret variables (no values) |
+| `.gitignore` | Keeps `.env` and local files out of the repository |
 
 ## Author
 
