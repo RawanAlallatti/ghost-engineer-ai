@@ -1189,9 +1189,23 @@ def scada_page(model):
     eq_id = c1.selectbox("Transformer", transformers)
     scenario = c2.selectbox("What the monitor measures", list(SCADA_SCENARIOS))
     send = st.checkbox("Send Telegram alert", value=True)
-    if not st.button("📡 Receive a new SCADA reading", type="primary", width="stretch"):
-        return
+    if st.button("📡 Receive a new SCADA reading", type="primary", width="stretch"):
+        run_scada_reading(model, eq_id, scenario, send)
 
+
+def demo_link_page(model):
+    """Presentation link: ?demo=1&key=<DEMO_KEY> sends one arcing reading for TR-04 straight away,
+    so a click on a button in the slides makes the phone ring. The key lives in the app Secrets,
+    so the link does nothing on a copy of the app without it."""
+    st.subheader("📡 SCADA feed (simulated): live demo")
+    if st.session_state.get("demo_sent"):
+        st.info("This demo reading was already sent. Open the link again to send another one.")
+        return
+    st.session_state["demo_sent"] = True
+    run_scada_reading(model, "TR-04", "Arcing (acetylene)", send=True)
+
+
+def run_scada_reading(model, eq_id, scenario, send):
     # 1) The reading arrives and is stored like any other DGA sample
     gases = scada_reading(scenario, np.random.default_rng())
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1246,8 +1260,13 @@ def main():
 
     # QR code link: ?id=TR-01 opens that equipment page directly
     equipment_id = st.query_params.get("id")
+    demo_key = get_secret("DEMO_KEY")
 
-    if equipment_id:
+    if st.query_params.get("demo") and demo_key and st.query_params.get("key") == demo_key:
+        demo_link_page(model)
+        st.divider()
+        st.link_button("⬅ Open the full app", "?")
+    elif equipment_id:
         equipment_page(equipment_id, model)
         st.divider()
         st.link_button("⬅ All equipment / manual input", "?")
