@@ -8,10 +8,10 @@ After the app diagnoses a transformer (fault type + severity) it must decide WHA
 This module learns that decision with tabular Q-learning in a simple simulated environment.
 
     state  = (fault type, severity level 1-4, equipment criticality)
-    action = monitor / schedule maintenance / urgent inspection / take offline
+    action = monitor / schedule maintenance / urgent inspection / shutdown
     reward = minus the cost of the action, with
              - a HEAVY penalty when a fault is missed and the transformer fails
-             - a LIGHT penalty for an unnecessary outage (taking it offline at low severity)
+             - a LIGHT penalty for an unnecessary outage (a shutdown at low severity)
 
 The Q-table has one row per state and one column per action. Each cell holds the expected long-run
 reward of taking that action in that state. The learned policy = the best action in each row.
@@ -32,7 +32,7 @@ import numpy as np
 FAULT_TYPES = ["Paper degradation", "Partial discharge", "Thermal", "Electrical"]
 SEVERITIES = [1, 2, 3, 4]          # from the IEEE C57.104 screening, see severity_level() below
 CRITICALITIES = ["Low", "High"]    # High = losing this item cuts loads (from the substation map)
-ACTIONS = ["Monitor", "Schedule maintenance", "Urgent inspection", "Take offline"]
+ACTIONS = ["Monitor", "Schedule maintenance", "Urgent inspection", "Shutdown"]
 ACTIONS_AR = ["مراقبة", "جدولة صيانة", "فحص عاجل", "فصل المعدة"]
 
 # ---------------------------------------------------------------------------
@@ -44,14 +44,14 @@ P_WORSEN = 0.15                                # chance per month that an untrea
 P_CLEAR = [0.30, 0.15, 0.05, 0.0]              # when monitoring: chance per month the resample shows no real fault
                                                # (one-off gas, sampling error), by severity 1-4
 
-ACTION_COST = [0.0, 2.0, 5.0, 10.0]            # monitor, schedule, urgent inspection, take offline
-OFFLINE_EXTRA_HIGH = 5.0                       # taking a high-criticality item offline interrupts loads
+ACTION_COST = [0.0, 2.0, 5.0, 10.0]            # monitor, schedule, urgent inspection, shutdown
+SHUTDOWN_EXTRA_HIGH = 5.0                       # a shutdown of a high-criticality item interrupts loads
 FIX_CHANCE = [0.0, 0.6, 0.8, 1.0]              # chance the action removes the fault this month
-FAIL_FACTOR = [1.0, 0.8, 0.4, 0.0]             # share of the failure risk that remains this month (offline = none)
+FAIL_FACTOR = [1.0, 0.8, 0.4, 0.0]             # share of the failure risk that remains this month (shutdown = none)
 
 MISSED_FAULT_PENALTY = 100.0                   # HEAVY: the transformer fails while still in service
 HIGH_CRITICALITY_FACTOR = 2.0                  # ... twice as bad for a high-criticality item
-UNNECESSARY_OUTAGE_PENALTY = 5.0               # LIGHT: taken offline although severity was only 1 or 2
+UNNECESSARY_OUTAGE_PENALTY = 5.0               # LIGHT: shut down although severity was only 1 or 2
 
 GAMMA = 0.95                                   # how much future months count compared with now
 MAX_MONTHS = 12                                # one episode = at most one year
@@ -87,7 +87,7 @@ N_ACTIONS = len(ACTIONS)                                              # 4
 
 def outcomes(fault, severity, crit, action):
     """All possible results of one month: list of (probability, reward, next state or None if the episode ends)."""
-    cost = ACTION_COST[action] + (OFFLINE_EXTRA_HIGH if action == 3 and crit == 1 else 0.0)
+    cost = ACTION_COST[action] + (SHUTDOWN_EXTRA_HIGH if action == 3 and crit == 1 else 0.0)
     if action == 3 and severity <= 2:
         cost += UNNECESSARY_OUTAGE_PENALTY
     p_fail = P_FAIL[severity - 1] * TYPE_RISK[fault] * FAIL_FACTOR[action]

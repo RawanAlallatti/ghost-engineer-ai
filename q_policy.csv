@@ -2,16 +2,16 @@ fault_type,severity,low_criticality,high_criticality
 Paper degradation,1,Monitor,Monitor
 Paper degradation,2,Schedule maintenance,Schedule maintenance
 Paper degradation,3,Schedule maintenance,Urgent inspection
-Paper degradation,4,Take offline,Take offline
+Paper degradation,4,Shutdown,Shutdown
 Partial discharge,1,Monitor,Monitor
 Partial discharge,2,Schedule maintenance,Schedule maintenance
 Partial discharge,3,Urgent inspection,Urgent inspection
-Partial discharge,4,Take offline,Take offline
+Partial discharge,4,Shutdown,Shutdown
 Thermal,1,Monitor,Schedule maintenance
 Thermal,2,Urgent inspection,Schedule maintenance
-Thermal,3,Take offline,Take offline
-Thermal,4,Take offline,Take offline
+Thermal,3,Shutdown,Shutdown
+Thermal,4,Shutdown,Shutdown
 Electrical,1,Schedule maintenance,Schedule maintenance
 Electrical,2,Schedule maintenance,Urgent inspection
-Electrical,3,Take offline,Take offline
-Electrical,4,Take offline,Take offline
+Electrical,3,Shutdown,Shutdown
+Electrical,4,Shutdown,Shutdown

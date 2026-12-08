@@ -366,7 +366,7 @@ def scan_station(model):
             problems.append(f"{t['Test']} failed on {t['Date']} but passed on retest.")
 
         # b) latest DGA sample (transformers only)
-        dga = query("SELECT * FROM dga_samples WHERE equipment_id = ? ORDER BY sample_date DESC", (eq_id,))
+        dga = query("SELECT * FROM dga_samples WHERE equipment_id = ? ORDER BY sample_date DESC, sample_id DESC", (eq_id,))
         if not dga.empty:
             d = dga.iloc[0]
             gases = {g: float(d[g]) for g in GAS_COLUMNS}
@@ -386,7 +386,7 @@ def scan_station(model):
                 if decision:
                     problems.append(f"🧠 Q-learning decision: {decision['action']} (fault: {decision['fault']}, "
                                     f"severity {decision['severity']}, {decision['criticality'].lower()} criticality).")
-                    if decision["action"] == "Take offline":
+                    if decision["action"] == "Shutdown":
                         levels.append("critical")          # the learned policy can raise the alarm level
 
         if problems:
@@ -1074,7 +1074,7 @@ def equipment_page(equipment_id, model):
         st.dataframe(tests, hide_index=True, width="stretch")
     field_checklist(equipment_id)
 
-    dga = query("SELECT * FROM dga_samples WHERE equipment_id = ? ORDER BY sample_date DESC",
+    dga = query("SELECT * FROM dga_samples WHERE equipment_id = ? ORDER BY sample_date DESC, sample_id DESC",
                 (equipment_id,))
     if not dga.empty:
         latest = dga.iloc[0]
@@ -1115,7 +1115,7 @@ def q_policy_report():
     same = int(sum(np.argmax(Q[s]) == np.argmax(best[s]) for s in range(qa.N_STATES)))
     strategies = {
         "Always monitor": lambda st_: 0,
-        "Always take offline": lambda st_: 3,
+        "Always shutdown": lambda st_: 3,
         "Simple rule: action = severity level": lambda st_: st_[1] - 1,
         "🧠 Q-learning (learned)": lambda st_: qa.decide(Q, *st_),
         "Exact optimum (check only)": lambda st_: int(np.argmax(best[qa.state_index(*st_)])),
@@ -1128,7 +1128,7 @@ def q_policy_page():
     st.subheader("🧠 Q-learning maintenance policy")
     st.caption("After the diagnosis, the Q-learning agent chooses what to do with a Q-table learned by trial and error in a "
                "simulated environment. State = fault type × severity (1–4, from the IEEE C57.104 screening) × "
-               "criticality. Actions = monitor / schedule maintenance / urgent inspection / take offline. "
+               "criticality. Actions = monitor / schedule maintenance / urgent inspection / shutdown. "
                "Reward = minus the cost, with a heavy penalty for a missed fault that leads to failure and a light "
                "penalty for an unnecessary outage. Code: q_agent.py.")
     Q, same, costs = q_policy_report()
@@ -1153,6 +1153,87 @@ def q_policy_page():
             "With real work-order history (technicians' confirmed findings) these numbers can be calibrated.")
 
 
+
+# ---------------------------------------------------------------
+# SCADA feed (SIMULATED). In real use, an online DGA monitor on the transformer measures the gases
+# every few hours and sends them to SCADA. Here a button plays that role. The new reading goes through
+# the same pipeline as everything else: IEEE check -> Random Forest -> Q-learning agent -> alert.
+# ---------------------------------------------------------------
+SCADA_SCENARIOS = {  # typical readings in ppm for a sealed transformer (demo values)
+    "Normal operation": {"Hydrogen": 30, "Methane": 20, "Ethane": 15, "Ethylene": 10, "Acetylene": 0,
+                         "Carbon Monoxide": 300, "Carbon Dioxide": 2500},
+    "Partial discharge (hydrogen rising)": {"Hydrogen": 150, "Methane": 20, "Ethane": 15, "Ethylene": 10,
+                                            "Acetylene": 0, "Carbon Monoxide": 300, "Carbon Dioxide": 2500},
+    "Paper insulation ageing (CO rising)": {"Hydrogen": 30, "Methane": 20, "Ethane": 15, "Ethylene": 10,
+                                            "Acetylene": 0, "Carbon Monoxide": 1000, "Carbon Dioxide": 10000},
+    "Severe overheating (thermal)": {"Hydrogen": 90, "Methane": 200, "Ethane": 120, "Ethylene": 180,
+                                     "Acetylene": 0, "Carbon Monoxide": 600, "Carbon Dioxide": 5000},
+    "Arcing (acetylene)": {"Hydrogen": 150, "Methane": 40, "Ethane": 10, "Ethylene": 60, "Acetylene": 25,
+                           "Carbon Monoxide": 400, "Carbon Dioxide": 3000},
+}
+SCADA_OXYGEN, SCADA_NITROGEN = 1500, 45000   # O2/N2 = 0.03 -> sealed transformer
+
+
+def scada_reading(scenario, rng):
+    """One simulated reading from the online DGA monitor: the scenario values with +/-5 % sensor noise."""
+    return {gas: round(value * rng.uniform(0.95, 1.05), 1) for gas, value in SCADA_SCENARIOS[scenario].items()}
+
+
+def scada_page(model):
+    st.subheader("📡 SCADA feed (simulated)")
+    st.caption("In real use, an online DGA monitor on each transformer sends its gas readings to SCADA. "
+               "Here the button plays that role: a new reading arrives and goes straight through the pipeline: "
+               "IEEE check → Random Forest diagnosis → Q-learning agent decision → alert.")
+    transformers = [e for e in query("SELECT equipment_id FROM equipment")["equipment_id"] if e.startswith("TR")]
+    c1, c2 = st.columns(2)
+    eq_id = c1.selectbox("Transformer", transformers)
+    scenario = c2.selectbox("What the monitor measures", list(SCADA_SCENARIOS))
+    send = st.checkbox("Send Telegram alert", value=True)
+    if not st.button("📡 Receive a new SCADA reading", type="primary", width="stretch"):
+        return
+
+    # 1) The reading arrives and is stored like any other DGA sample
+    gases = scada_reading(scenario, np.random.default_rng())
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    execute("""INSERT INTO dga_samples (equipment_id, sample_date, Hydrogen, Methane, Ethane, Ethylene, Acetylene,
+               "Carbon Monoxide", "Carbon Dioxide", Oxygen, Nitrogen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (eq_id, stamp, *[gases[g] for g in GAS_COLUMNS], SCADA_OXYGEN, SCADA_NITROGEN))
+    st.markdown(f"**① Reading received from SCADA** · {eq_id} · {stamp}")
+    st.dataframe(pd.DataFrame([{f"{FORMULA[g]}": gases[g] for g in GAS_COLUMNS}]), hide_index=True, width="stretch")
+
+    # 2) IEEE check  3) Random Forest  4) Q-learning agent
+    status = gas_status(gases, "Sealed")
+    result = diagnose(gases, status, model)
+    elevated = [f"{FORMULA[g]} {status[g]}" for g in GAS_COLUMNS if status[g] != "Normal"]
+    st.markdown("**② IEEE check:** " + (", ".join(elevated) if elevated else "all gases normal"))
+    if result["App Result"] == "No fault indication":
+        st.success("✅ No fault indication: routine monitoring, no alert sent.")
+        return
+    diagnosis = (f"{result['ML Type']} fault (Random Forest, {result['Confidence']:.0%} confidence)"
+                 if result["App Result"] == "ML diagnosis" else f"{result['App Result']} (rule)")
+    st.markdown(f"**③ Diagnosis:** {diagnosis}")
+    decision = q_decision(result, status, is_high_criticality(eq_id))
+    st.markdown(f"**④ Q-learning agent:** fault {decision['fault']} · severity {decision['severity']} · "
+                f"criticality {decision['criticality']} → **{decision['action']}** ({decision['action_ar']})")
+
+    # 5) Alert, using the same alert system as the station scan
+    finding = next((f for f in scan_station(model) if f["equipment_id"] == eq_id), None)
+    if finding:
+        create_work_orders([finding])
+        if finding["level"] == "critical":
+            st.error(f"🚨 {LEVEL_LABEL['critical']}: {eq_id} needs attention now.")
+            try:
+                st.audio("ghost_critical_alarm_1.mp3", autoplay=True)
+            except Exception:
+                pass
+        else:
+            st.warning(f"{LEVEL_LABEL[finding['level']]}: {eq_id}")
+        if send:
+            ok = send_alert(alert_text(finding), finding["level"])
+            st.markdown("**⑤ Alert:** " + ("📱 sent to Telegram." if ok else "Telegram not configured: shown here only."))
+        st.link_button("Open equipment page", f"?id={eq_id}")
+
+
 def main():
     st.set_page_config(page_title="Ghost Engineer AI", page_icon="⚡", layout="centered")
     st.title("⚡ Ghost Engineer AI")
@@ -1172,12 +1253,15 @@ def main():
         st.link_button("⬅ All equipment / manual input", "?")
     else:
         ids = query("SELECT equipment_id FROM equipment")["equipment_id"].tolist()
-        choice = st.selectbox("Open a page", ["🔔 Alert system: scan the station", "🗺️ Substation map",
+        choice = st.selectbox("Open a page", ["🔔 Alert system: scan the station", "📡 SCADA feed (simulated)",
+                                              "🗺️ Substation map",
                                                      "📊 Maintenance priority", "🧠 Q-learning policy",
                                                      "🔁 Work orders",
                                                      "Manual DGA input"] + ids)
         if choice == "🔔 Alert system: scan the station":
             agent_page(model)
+        elif choice == "📡 SCADA feed (simulated)":
+            scada_page(model)
         elif choice == "🗺️ Substation map":
             map_page(model)
         elif choice == "📊 Maintenance priority":

@@ -79,6 +79,7 @@ The IEEE layer works as a **gate**: the ML model has no "healthy" class and woul
 | Page | What it does |
 |---|---|
 | 🔔 **Alert system** | Scans every item, diagnoses, picks the action with the Q-table, sets the alarm level, routes to the right department, sends Telegram alerts and opens work orders |
+| 📡 **SCADA feed (simulated)** | A new reading from an online DGA monitor arrives through SCADA and goes straight through the pipeline: IEEE check → Random Forest → Q-learning agent → alert |
 | 🧠 **Q-learning policy** | The learned policy, a check against the exact optimum and a comparison with simple strategies |
 | 🗺️ **Substation map** | 11 kV ring network coloured by alarm level; "what if we take this item out?" shows which loads stay supplied, move to the generator or UPS, or lose supply (N-1 check) |
 | 📋 **Planned shutdown** | Checks one week's notice and working hours, lists who must be notified, writes the formal letter (Arabic + English) and sends the notice |
@@ -104,16 +105,16 @@ After the diagnosis, a reinforcement-learning agent must decide **what to do**. 
 | | |
 |---|---|
 | **State** | fault type (paper degradation, partial discharge, thermal, electrical) × severity 1–4 × criticality (low / high) = 32 states |
-| **Actions** | monitor · schedule maintenance · urgent inspection · take offline |
-| **Reward** | minus the cost of the action; **heavy penalty (−100, ×2 for high criticality)** when a fault is missed and the transformer fails; **light penalty (−5)** for an unnecessary outage (taken offline at severity 1–2) |
+| **Actions** | monitor · schedule maintenance · urgent inspection · shutdown (take the equipment out of service) |
+| **Reward** | minus the cost of the action; **heavy penalty (−100, ×2 for high criticality)** when a fault is missed and the transformer fails; **light penalty (−5)** for an unnecessary outage (a shutdown at severity 1–2) |
 | **Learning** | 400,000 simulated episodes (one month per step, up to 12 months); after each step `Q[s,a] ← Q[s,a] + α·(r + γ·max Q[s′] − Q[s,a])` |
 | **Output** | `q_table.npy` (the Q-table) and `q_policy.csv` (the learned policy, readable) |
 
 **Severity levels** (our scale, derived from the IEEE C57.104 screening in the app): 1 = one gas Elevated · 2 = two or more Elevated · 3 = any gas High · 4 = acetylene High or three or more gases High. **Criticality** comes from the substation map: high if taking the item out cuts loads or puts the critical loads on battery.
 
-**Learned policy (summary):** severity 1 → mostly monitor (resample) · severity 2 → schedule maintenance (urgent inspection for high-criticality thermal/electrical faults) · severity 3 → urgent inspection, or take offline for thermal/electrical · severity 4 → take offline.
+**Learned policy (summary):** severity 1 → mostly monitor (resample) · severity 2 → schedule maintenance (urgent inspection for high-criticality thermal/electrical faults) · severity 3 → urgent inspection, or shutdown for thermal/electrical · severity 4 → shutdown.
 
-**Check:** the learned policy matches the exact optimum (value iteration on the same model) in 27 of 32 states; where it differs, the two best actions are near-ties. Average cost per episode in the simulation: Q-learning 8.4 · always monitor 71.5 · always take offline 15.0 · simple rule "action = severity" 8.7.
+**Check:** the learned policy matches the exact optimum (value iteration on the same model) in 27 of 32 states; where it differs, the two best actions are near-ties. Average cost per episode in the simulation: Q-learning 8.4 · always monitor 71.5 · always shutdown 15.0 · simple rule "action = severity" 8.7.
 
 ⚠️ **The environment is simulated.** Failure and worsening probabilities and all costs are assumptions written at the top of `q_agent.py`, because no failure history is available. With real work-order history (the technicians' confirmed findings) they can be calibrated and the agent retrained.
 
@@ -129,10 +130,10 @@ Scan every item: open test failures + latest DGA result
    │
    ▼
 Q-learning decision (q_agent.py): fault type + severity 1–4 + criticality
-   → monitor / schedule maintenance / urgent inspection / take offline
+   → monitor / schedule maintenance / urgent inspection / shutdown
    │
    ▼
-Alarm level (rules from the sourced engineer guide; "take offline" → Critical)
+Alarm level (rules from the sourced engineer guide; "shutdown" → Critical)
    🔴 Critical  e.g. acetylene High (active arcing), or a failed test marked "do not energize"
    🟠 Warning   other elevated gases or failed tests
    🔵 Info      failures already resolved by a retest
@@ -173,6 +174,8 @@ python q_agent.py
 ## Ghost Engineer and SCADA
 
 SCADA shows what is happening now (voltages, currents, breaker states, trips). Ghost Engineer covers what SCADA does not see: offline test and laboratory results (DGA, Megger, TTR), slow problems developing inside equipment, what they mean, what to do next and who should go. It complements SCADA; it does not replace it.
+
+**How they connect:** some transformers carry an **online DGA monitor** that measures the gases every few hours and sends them to SCADA. The 📡 SCADA feed page simulates this: a new reading arrives, the Random Forest diagnoses the fault, the Q-learning agent decides the action, and the alert system notifies the department. In this prototype the feed is simulated (there is no connection to a real SCADA system).
 
 ## Privacy and security
 
